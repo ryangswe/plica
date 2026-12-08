@@ -66,12 +66,11 @@ pub fn read_file(path: String, encoding: Option<String>) -> Result<FileData, Str
 }
 
 /// Whether a file looks binary (judged from its first 8 KB, like `read_file`): batches skip those.
-pub fn looks_binary(path: &Path) -> bool {
+/// An error means the file couldn't be read at all, which batches report separately.
+pub fn looks_binary(path: &Path) -> std::io::Result<bool> {
     let mut head = Vec::with_capacity(8000);
-    match File::open(path).and_then(|f| f.take(8000).read_to_end(&mut head)) {
-        Ok(_) => decode_text(&head).is_none(),
-        Err(_) => true, // unreadable: nothing to show either
-    }
+    File::open(path).and_then(|f| f.take(8000).read_to_end(&mut head))?;
+    Ok(decode_text(&head).is_none())
 }
 
 /// Whether a watcher event in the file's folder is about the file. Removals count too, so the
@@ -106,6 +105,8 @@ mod tests {
         let p = dir.join("b.bin");
         File::create(&p).unwrap().write_all(&[1, 2, 0, 3]).unwrap();
         assert!(read_file_data(&p).unwrap().binary);
+        assert!(looks_binary(&p).unwrap());
+        assert!(looks_binary(&dir.join("missing.md")).is_err());
     }
 
     #[test]

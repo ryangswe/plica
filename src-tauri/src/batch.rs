@@ -1,7 +1,7 @@
 //! Opening several files at once (Finder multi-select, Dock drop, command line, drag and drop) and
 //! whole folders (File → Open Folder…). A batch becomes one window with the files listed in a sidebar,
-//! in the order Finder lists them by name. Files Plica can't show (binary) are skipped and named in a
-//! notice.
+//! in the order Finder lists them by name. Files Plica can't show (binary) or can't read are skipped
+//! and named in a notice.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ pub struct Plan {
     pub files: Vec<PathBuf>,
     /// Files left out because they aren't text.
     pub skipped: Vec<PathBuf>,
+    /// Files and folders that couldn't be read, with why ("no permission").
+    pub unreadable: Unreadable,
     /// The folder, when the batch is one folder (for messages).
     pub folder: Option<PathBuf>,
 }
@@ -138,14 +140,50 @@ fn name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Top-level, non-hidden files of a folder, sorted like Finder's name order.
-pub fn folder_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|it| it.filter_map(Result::ok).map(|e| e.path()).collect())
-        .unwrap_or_default();
-    files.retain(|p| p.is_file() && !name(p).starts_with('.'));
+/// Paths that couldn't be read, each with why ("no permission").
+pub type Unreadable = Vec<(PathBuf, String)>;
+
+/// Top-level, non-hidden files of a folder, sorted like Finder's name order, and the entries that
+/// couldn't be looked at (a folder you may list but not enter, a link to a file that's gone).
+pub fn folder_files(dir: &Path) -> std::io::Result<(Vec<PathBuf>, Unreadable)> {
+    let (mut files, mut unreadable) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(dir)? {
+        let p = match entry {
+            Ok(e) => e.path(),
+            Err(e) => {
+                unreadable.push((dir.to_path_buf(), why(&e)));
+                continue;
+            }
+        };
+        if name(&p).starts_with('.') {
+            continue;
+        }
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() => files.push(p),
+            Ok(_) => {} // subfolders aren't listed
+            Err(e) => unreadable.push((p, why(&e))),
+        }
+    }
     files.sort_by(|a, b| natural_cmp(&name(a), &name(b)));
-    files
+    Ok((files, unreadable))
+}
+
+/// Why a file couldn't be read, short enough for a notice: "no permission", or the system's own
+/// words without the error number.
+pub fn why(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "no permission".into(),
+        std::io::ErrorKind::NotFound => "not found".into(),
+        _ => {
+            let text = e.to_string();
+            let text = text.split(" (os error").next().unwrap_or_default().trim();
+            let mut chars = text.chars();
+            match chars.next() {
+                Some(first) => first.to_lowercase().chain(chars).collect(),
+                None => "couldn't open".into(),
+            }
+        }
+    }
 }
 
 /// What to open for these paths: folders expand to their files; binary files are set aside.
@@ -158,39 +196,73 @@ pub fn plan(paths: &[PathBuf]) -> Plan {
         _ => None,
     };
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut unreadable: Unreadable = Vec::new();
     for p in &paths {
-        if p.is_dir() {
-            candidates.extend(folder_files(p));
-        } else if p.is_file() && !candidates.contains(p) {
-            candidates.push(p.clone());
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_dir() => match folder_files(p) {
+                Ok((files, errors)) => {
+                    candidates.extend(files);
+                    unreadable.extend(errors);
+                }
+                Err(e) => unreadable.push((p.clone(), why(&e))),
+            },
+            Ok(m) if m.is_file() => candidates.push(p.clone()),
+            Ok(_) => {}
+            Err(e) => unreadable.push((p.clone(), why(&e))),
         }
     }
+    // A file chosen twice, or chosen along with its folder, is listed once.
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|p| seen.insert(p.clone()));
+    unreadable.retain(|(p, _)| seen.insert(p.clone()));
     if folder.is_none() {
         candidates.sort_by(|a, b| natural_cmp(&name(a), &name(b)));
     }
-    let (files, skipped) = candidates.into_iter().partition(|p| !crate::files::looks_binary(p));
-    Plan { files, skipped, folder }
+    let (mut files, mut skipped) = (Vec::new(), Vec::new());
+    for p in candidates {
+        match crate::files::looks_binary(&p) {
+            Ok(false) => files.push(p),
+            Ok(true) => skipped.push(p),
+            Err(e) => unreadable.push((p, why(&e))),
+        }
+    }
+    Plan { files, skipped, unreadable, folder }
 }
 
-/// "Opened 7 files. Skipped 2 that aren't text: logo.png, report.pdf"
+/// "logo.png, report.pdf, and 3 more"
+fn some_names(names: Vec<String>) -> String {
+    let more = names.len().saturating_sub(4);
+    let shown = names.into_iter().take(4).collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{shown}, and {more} more") } else { shown }
+}
+
+/// "Opened 7 files. Skipped 2 that aren't text: logo.png, report.pdf. Couldn't read 1: notes.md (no permission)"
 pub fn summary(plan: &Plan) -> Option<String> {
-    if plan.files.is_empty() {
-        let where_ = plan.folder.as_deref().map_or("these files".to_string(), |f| format!("“{}”", name(f)));
-        return Some(format!("Nothing to show in {where_}: Plica opens text files only."));
+    let where_ = || plan.folder.as_deref().map_or("these files".to_string(), |f| format!("“{}”", name(f)));
+    if plan.files.is_empty() && plan.unreadable.is_empty() {
+        return Some(format!("Nothing to show in {}: Plica opens text files only.", where_()));
     }
-    if plan.skipped.is_empty() {
+    if plan.skipped.is_empty() && plan.unreadable.is_empty() {
         return None;
     }
-    let names: Vec<String> = plan.skipped.iter().take(4).map(|p| name(p)).collect();
-    let more = plan.skipped.len().saturating_sub(4);
-    let list = if more > 0 { format!("{}, and {more} more", names.join(", ")) } else { names.join(", ") };
+    // The chosen folder itself can't be opened.
+    if let (Some(folder), [(only, why)]) = (&plan.folder, plan.unreadable.as_slice()) {
+        if only == folder && plan.files.is_empty() && plan.skipped.is_empty() {
+            return Some(format!("Couldn't open “{}” ({why}).", name(folder)));
+        }
+    }
     let n = plan.files.len();
-    let s = plan.skipped.len();
-    Some(format!(
-        "Opened {n} file{}. Skipped {s} that {} text: {list}",
-        if n == 1 { "" } else { "s" },
-        if s == 1 { "isn't" } else { "aren't" }
-    ))
+    let mut parts = vec![if n == 0 { format!("Nothing to show in {}", where_()) } else { format!("Opened {n} file{}", if n == 1 { "" } else { "s" }) }];
+    if !plan.skipped.is_empty() {
+        let s = plan.skipped.len();
+        let list = some_names(plan.skipped.iter().map(|p| name(p)).collect());
+        parts.push(format!("Skipped {s} that {} text: {list}", if s == 1 { "isn't" } else { "aren't" }));
+    }
+    if !plan.unreadable.is_empty() {
+        let list = some_names(plan.unreadable.iter().map(|(p, why)| format!("{} ({why})", name(p))).collect());
+        parts.push(format!("Couldn't read {}: {list}", plan.unreadable.len()));
+    }
+    Some(parts.join(". "))
 }
 
 /// Open a batch (several files and/or folders) in window `target`, or in a window of its own. Asks
@@ -306,5 +378,55 @@ mod tests {
         let p = Plan { folder: Some(PathBuf::from("/x/pics")), ..Default::default() };
         assert_eq!(summary(&p).unwrap(), "Nothing to show in “pics”: Plica opens text files only.");
         assert_eq!(summary(&Plan { files: vec![PathBuf::from("/a.md")], ..Default::default() }), None);
+    }
+
+    #[test]
+    fn names_files_it_cannot_read_apart_from_ones_that_are_not_text() {
+        let dir = std::env::temp_dir().join(format!("plica-batch-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        File::create(dir.join("a.md")).unwrap().write_all(b"# a").unwrap();
+        File::create(dir.join("logo.png")).unwrap().write_all(&[0x89, b'P', 0, 0, 1]).unwrap();
+        // A file chosen in Finder and then deleted before Plica got to it.
+        let p = plan(&[dir.join("a.md"), dir.join("logo.png"), dir.join("gone.md")]);
+        assert_eq!(p.files, [dir.join("a.md")]);
+        assert_eq!(p.skipped, [dir.join("logo.png")]);
+        assert_eq!(p.unreadable, [(dir.join("gone.md"), "not found".to_string())]);
+        assert_eq!(summary(&p).unwrap(), "Opened 1 file. Skipped 1 that isn't text: logo.png. Couldn't read 1: gone.md (not found)");
+        // Chosen twice, or chosen along with its folder: listed once.
+        let p = plan(&[dir.join("gone.md"), dir.join("gone.md"), dir.join("a.md"), dir.clone()]);
+        assert_eq!(p.unreadable.len(), 1);
+        assert_eq!(p.files, [dir.join("a.md")]);
+        assert_eq!(why(&std::io::Error::other("Resource busy (os error 16)")), "resource busy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("locked.md");
+            File::create(&locked).unwrap().write_all(b"secret").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let p = plan(std::slice::from_ref(&locked));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!((p.files.len(), p.skipped.len()), (0, 0), "an unreadable file isn't called binary");
+            assert_eq!(summary(&p).unwrap(), "Nothing to show in these files. Couldn't read 1: locked.md (no permission)");
+            // A folder Plica can't list says so, instead of "Plica opens text files only".
+            let sub = dir.join("private");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let p = plan(std::slice::from_ref(&sub));
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(summary(&p).unwrap(), "Couldn't open “private” (no permission).");
+            // A folder you may list but not enter: its files can't be looked at, so they aren't "not text".
+            File::create(sub.join("inside.md")).unwrap().write_all(b"x").unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let p = plan(std::slice::from_ref(&sub));
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(summary(&p).unwrap(), "Nothing to show in “private”. Couldn't read 1: inside.md (no permission)");
+            // A link to a file that's gone is named, not dropped.
+            std::os::unix::fs::symlink(dir.join("nowhere.md"), sub.join("link.md")).unwrap();
+            let p = plan(std::slice::from_ref(&sub));
+            assert_eq!(p.files, [sub.join("inside.md")]);
+            assert_eq!(p.unreadable, [(sub.join("link.md"), "not found".to_string())]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
