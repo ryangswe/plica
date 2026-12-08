@@ -405,9 +405,31 @@ fn open_in_editor(app: &AppHandle, label: &str, bundle_id: &str, path: &Path) {
         }
         *last = Some((path.to_path_buf(), now));
     }
-    // Editors can take a few seconds to start: say something right away.
-    let _ = app.emit_to(EventTarget::webview_window(label), "notice", format!("Opening in {}…", editor_name(bundle_id)));
-    let _ = Command::new("open").arg("-b").arg(bundle_id).arg(path).spawn();
+    // Editors can take a few seconds to start: say something right away, and again if it didn't work.
+    let name = editor_name(bundle_id);
+    let _ = app.emit_to(EventTarget::webview_window(label), "notice", format!("Opening in {name}…"));
+    let mut cmd = Command::new("open");
+    cmd.arg("-b").arg(bundle_id).arg(path);
+    let (app, label) = (app.clone(), label.to_string());
+    // `open` returns once the editor has the file (or failed to); off the main thread.
+    std::thread::spawn(move || {
+        if let Err(why) = run(cmd) {
+            // Let the user try again right away.
+            *LAST_EDITOR_OPEN.lock().unwrap() = None;
+            let _ = app.emit_to(EventTarget::webview_window(label), "notice", format!("Couldn't open it in {name}: {why}"));
+        }
+    });
+}
+
+/// Run a command to the end: Err with the first line it printed to stderr (or its exit status) when
+/// it fails.
+fn run(mut cmd: Command) -> Result<(), String> {
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(stderr.lines().map(str::trim).find(|l| !l.is_empty()).map_or_else(|| out.status.to_string(), str::to_string))
 }
 
 /// A file was shown: put it at the top of Open Recent, and tell macOS too (Dock menu, Finder's
@@ -445,6 +467,23 @@ pub fn register_shortcuts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_command_says_why() {
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(script);
+            c
+        };
+        assert_eq!(run(sh("exit 0")), Ok(()));
+        assert_eq!(run(sh("echo '' >&2; echo 'Unable to find application named x' >&2; exit 1")), Err("Unable to find application named x".into()));
+        assert!(run(sh("exit 3")).unwrap_err().contains('3'));
+        assert!(run(Command::new("/no/such/program")).is_err());
+        // What the menu runs, with an app that isn't installed: `open` fails and says so.
+        let mut open = Command::new("open");
+        open.arg("-b").arg("dev.plica.no-such-editor").arg("/");
+        assert!(run(open).unwrap_err().contains("dev.plica.no-such-editor"));
+    }
 
     #[test]
     fn editor_choice_prefers_saved_then_first_installed_never_none_when_one_exists() {

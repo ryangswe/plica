@@ -7,6 +7,10 @@ All notable changes to Plica are listed here. The format follows
 
 ### Fixed
 
+- Open in Editor now says so when the editor couldn't be opened (for example, it was uninstalled), instead of
+  only "Opening in …". Showing a file in its folder, opening a new window, Recent Changes and saving the remote
+  images setting also say when they fail, and Plica says once per file when it can't watch it for changes.
+- A window that fails to open no longer leaves a placeholder that the next opened file would be sent to.
 - A typo in a hand-edited `settings.json` no longer loses your other settings. Plica used to read a file it
   couldn't parse as empty and save over it; it now leaves the file alone, uses the defaults, and says once
   what's wrong and where. Settings are also saved atomically.

@@ -242,8 +242,18 @@ fn create_window_with(app: &AppHandle, path: Option<PathBuf>, list: Option<batch
     } else {
         builder.center()
     };
-    builder.build()?;
+    // A window that failed to build mustn't stay in the state: it would look empty, and the next file
+    // opened would be sent to it and never shown.
+    built(&state.windows, &label, builder.build())?;
     Ok(label)
+}
+
+/// Pass on a window build's result, forgetting the window's state if the build failed.
+fn built<T, E>(windows: &Mutex<HashMap<String, WindowState>>, label: &str, result: Result<T, E>) -> Result<T, E> {
+    if result.is_err() {
+        windows.lock().unwrap().remove(label);
+    }
+    result
 }
 
 /// Show a short message in a window: right away if it's loaded, else once it is. Without a window,
@@ -393,6 +403,17 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::fs::File;
+
+    #[test]
+    fn a_window_that_failed_to_build_leaves_no_state() {
+        let windows = Mutex::new(HashMap::new());
+        windows.lock().unwrap().insert("w1".to_string(), WindowState::default());
+        windows.lock().unwrap().insert("w2".to_string(), WindowState::default());
+        assert_eq!(built(&windows, "w1", Ok::<_, String>(())), Ok(()));
+        assert_eq!(built(&windows, "w2", Err::<(), _>("no display".to_string())), Err("no display".to_string()));
+        let left: Vec<String> = windows.lock().unwrap().keys().cloned().collect();
+        assert_eq!(left, ["w1"]);
+    }
 
     #[test]
     fn startup_skips_empty_window_when_a_file_is_already_open() {

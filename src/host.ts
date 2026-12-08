@@ -220,12 +220,18 @@ export async function createTauriHost(): Promise<Host> {
   let changeHandler: (() => void) | null = null;
 
   const toDoc = (r: RawFile): FileDoc => ({ ...r });
+  // Calls nobody waits on still say when they fail: as a notice once init has a window to show it in.
+  let report: (msg: string) => void = (msg) => console.error(msg);
+  const failed = (what: string) => (err: unknown) => report(`${what}: ${String(err)}`);
+  // Opening or reloading a file watches it again: say a watch failed once per file, not every time.
+  let unwatchable: string | null = null;
 
   return {
     kind: "tauri",
     canReadPaths: true,
     nativeMenu: /Mac/.test(navigator.platform),
     async init({ openPath, list, error, dragging, command, notice, remoteContent, chrome }) {
+      report = notice;
       await win.listen<{ tabBarInset: number; fullscreen: boolean }>("window-chrome", (e) => chrome(e.payload));
       invoke("resend_window_chrome").catch(() => {}); // macOS only; the first report may predate us
       await win.listen<string>("open-path", (e) => openPath(e.payload));
@@ -268,9 +274,15 @@ export async function createTauriHost(): Promise<Host> {
     },
     watch(path, onChange) {
       changeHandler = onChange;
-      invoke("watch_file", { path }).catch(() => {
-        /* watching is best-effort (network drives etc.) */
-      });
+      invoke("watch_file", { path }).then(
+        () => (unwatchable = null),
+        (err) => {
+          // Some disks can't be watched (network drives etc.): the file still shows, it just won't reload.
+          if (unwatchable === path) return;
+          unwatchable = path;
+          failed("Plica can't watch this file, so it won't reload when it changes")(err);
+        },
+      );
     },
     assetUrl(path) {
       return convertFileSrc(path);
@@ -282,13 +294,13 @@ export async function createTauriHost(): Promise<Host> {
       win.setTitle(title).catch(() => {});
     },
     openInNewWindow(path, at) {
-      invoke("open_window", { path, x: at?.x ?? null, y: at?.y ?? null }).catch(() => {});
+      invoke("open_window", { path, x: at?.x ?? null, y: at?.y ?? null }).catch(failed("Couldn't open a new window"));
     },
     reveal(path) {
-      revealItemInDir(path).catch(() => {});
+      revealItemInDir(path).catch(failed("Couldn't show the file in its folder"));
     },
     recentChanges() {
-      invoke("recent_changes").catch(() => {});
+      invoke("recent_changes").catch(failed("Couldn't look for recent changes"));
     },
     contextMenu(items, x, y) {
       void (async () => {
@@ -304,7 +316,7 @@ export async function createTauriHost(): Promise<Host> {
       return invoke<boolean>("get_remote_content").catch(() => false);
     },
     setRemoteContent(allowed) {
-      invoke("save_remote_content", { allowed }).catch(() => {});
+      invoke("save_remote_content", { allowed }).catch(failed("Couldn't save the remote images setting"));
     },
     async defaultApps() {
       return invoke<DefaultAppsInfo>("default_apps").catch(() => null);
@@ -316,7 +328,7 @@ export async function createTauriHost(): Promise<Host> {
       return invoke<boolean>("default_apps_prompt_dismissed").catch(() => true);
     },
     dismissDefaultAppsPrompt() {
-      invoke("dismiss_default_apps_prompt").catch(() => {});
+      invoke("dismiss_default_apps_prompt").catch(failed("Couldn't save that choice"));
     },
     async takePendingCommand() {
       return invoke<string | null>("take_pending_command").catch(() => null);
