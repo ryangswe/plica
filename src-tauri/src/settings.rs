@@ -2,6 +2,7 @@
 //! ~/Library/Application Support/dev.plica.viewer/settings.json), e.g.
 //! {"editor": "com.microsoft.VSCode", "recent": ["..."], "remoteContent": false}.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -37,21 +38,36 @@ fn load(file: &Path) -> Result<Settings, String> {
     }
 }
 
+/// Why a setting wasn't saved.
+#[derive(Debug)]
+enum SaveError {
+    /// The file has an error (or can't be read); it is left as it is.
+    Broken(String),
+    /// Writing failed (disk full, permissions, a file held open on Windows...).
+    Io(String),
+}
+
 /// Set one key in `file` and keep the rest. Refuses (and changes nothing) when the file has an error. The
-/// new file is written next to it and renamed over it, so a reader never sees half a file.
-fn update(file: &Path, key: &str, value: serde_json::Value) -> Result<(), String> {
+/// new file is written and flushed next to it, then renamed over it, so a reader (or a crash) never leaves
+/// half a file. A symlinked settings.json stays a symlink: the file it points to is the one replaced.
+fn update(file: &Path, key: &str, value: serde_json::Value) -> Result<(), SaveError> {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load(file)?;
+    let mut map = load(file).map_err(SaveError::Broken)?;
     map.insert(key.to_string(), value);
-    let text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("couldn't create its folder ({e})"))?;
+    let text = serde_json::to_string_pretty(&map).map_err(|e| SaveError::Io(e.to_string()))?;
+    let target = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| SaveError::Io(format!("couldn't create its folder ({e})")))?;
     }
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("couldn't write it ({e})"))?;
-    std::fs::rename(&tmp, file).map_err(|e| {
+    let tmp = target.with_extension("json.tmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    let result = written.and_then(|()| std::fs::rename(&tmp, &target));
+    result.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("couldn't replace it ({e})")
+        SaveError::Io(format!("couldn't write it ({e})"))
     })
 }
 
@@ -63,19 +79,24 @@ pub fn read(app: &AppHandle) -> serde_json::Value {
 
 pub fn write(app: &AppHandle, key: &str, value: serde_json::Value) {
     let Some(file) = path(app) else { return };
-    if let Err(why) = update(&file, key, value) {
-        eprintln!("plica: not saving \"{key}\" to {}: {why}", file.display());
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            let msg = format!(
-                "Plica's settings file has an error, so settings changes aren't saved until it's fixed or deleted: {why}. {}",
-                file.display()
-            );
-            // Only into a window that's already open: a settings write never opens one.
-            let focused = app.webview_windows().into_iter().find(|(_, w)| w.is_focused().unwrap_or(false));
-            if let Some((label, _)) = focused {
-                crate::notify(app, Some(&label), &msg);
-            }
-        }
+    let Err(err) = update(&file, key, value) else { return };
+    let msg = match &err {
+        SaveError::Broken(why) => format!(
+            "Plica's settings file has an error, so settings changes aren't saved until it's fixed or deleted: {why}. {}",
+            file.display()
+        ),
+        SaveError::Io(why) => format!("Couldn't save Plica's settings: {why}. {}", file.display()),
+    };
+    eprintln!("plica: not saving \"{key}\": {msg}");
+    // Once per run, into a window that's already open (a settings write never opens one). Counted as shown
+    // only once a window got it.
+    if WARNED.load(Ordering::Relaxed) {
+        return;
+    }
+    let focused = app.webview_windows().into_iter().find(|(_, w)| w.is_focused().unwrap_or(false));
+    if let Some((label, _)) = focused {
+        WARNED.store(true, Ordering::Relaxed);
+        crate::notify(app, Some(&label), &msg);
     }
 }
 
@@ -144,7 +165,7 @@ mod tests {
             let file = temp("broken");
             std::fs::write(&file, broken).unwrap();
             assert!(load(&file).is_err(), "{broken:?} should be an error");
-            assert!(update(&file, "recent", json!(["/a.md"])).is_err());
+            assert!(matches!(update(&file, "recent", json!(["/a.md"])), Err(SaveError::Broken(_))));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
         }
     }
@@ -163,6 +184,19 @@ mod tests {
         std::fs::write(&file, "{\n  \"editor\": \"code\"\n  \"recent\": []\n}").unwrap();
         let err = load(&file).unwrap_err();
         assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_stays_a_symlink() {
+        let file = temp("link");
+        let real = file.with_file_name("dotfiles-settings.json");
+        std::fs::write(&real, "{\"editor\": \"code\"}").unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        update(&file, "remoteContent", json!(true)).unwrap();
+        assert!(std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
+        let map = load(&real).unwrap();
+        assert_eq!((map["editor"].clone(), map["remoteContent"].clone()), (json!("code"), json!(true)));
     }
 
     #[test]

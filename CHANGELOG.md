@@ -5,6 +5,12 @@ All notable changes to Plica are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A typo in a hand-edited `settings.json` no longer loses your other settings. Plica used to read a file it
+  couldn't parse as empty and save over it; it now leaves the file alone, uses the defaults, and says once
+  what's wrong and where. Settings are also saved atomically.
+
 ### Added
 
 - macOS: a one-line install from Terminal (`scripts/install-macos.sh`). It checks the download's SHA-256 and
