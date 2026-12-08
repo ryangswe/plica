@@ -47,7 +47,7 @@ jobs:
           # One draft per version: if it exists (an earlier push already drafted this version), build nothing.
           # Read the list first: with pipefail, `gh | grep -q` can fail when grep stops early and draft twice.
           existing="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')"
-          if grep -qx "v$VERSION" <<< "$existing"; then
+          if grep -qxF "v$VERSION" <<< "$existing"; then
             echo "::warning::A release for v$VERSION already exists, so nothing was built. To rebuild it, delete that release and re-run this workflow."
             exit 0
           fi

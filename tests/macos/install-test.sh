@@ -1,13 +1,15 @@
 #!/bin/bash
 # Tests scripts/install-macos.sh against a local stand-in release (no network): a fresh install, an upgrade,
-# and failures in the copy, the signature check and the swap, which must leave the installed app as it was.
+# and failures (the copy, the signature check, the swap, putting the old app back, an interrupt, Plica still
+# running, a cut-off script, an old app that can't be deleted), which must never leave you without Plica.
 # macOS only (hdiutil, codesign). Run: bash tests/macos/install-test.sh
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 script="$root/scripts/install-macos.sh"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+fake=""
+trap 'if [ -n "$fake" ]; then kill "$fake" 2>/dev/null || true; fi; chmod -R u+w "$work"; rm -rf "$work"' EXIT
 
 case "$(uname -m)" in arm64) arch=aarch64 ;; *) arch=x64 ;; esac
 
@@ -45,15 +47,17 @@ install_old() {
 }
 is_old() { [ -f "$1/Plica.app/Contents/marker" ]; }
 is_new() { [ -x "$1/Plica.app/Contents/MacOS/plica" ] && ! is_old "$1"; }
-no_leftovers() { [ ! -e "$1/.Plica.app.installing" ] && [ ! -e "$1/.Plica.app.old" ]; }
+no_leftovers() { ! compgen -G "$1/.plica-install.*" > /dev/null; }
 
-# run <dir> [stub dir]: the installer into <dir>, with stub commands first on PATH. Prints its exit code.
+# run <dir> [stub dir] [script]: the installer into <dir>, with stub commands first on PATH, fed to bash on
+# stdin as `curl ... | bash` does. Prints its exit code.
 run() {
   local path="$PATH"
   if [ -n "${2:-}" ]; then path="$2:$PATH"; fi
-  if PATH="$path" PLICA_RELEASE_API="file://$work/release.json" PLICA_INSTALL_DIR="$1" bash "$script" \
+  if PATH="$path" PLICA_RELEASE_API="file://$work/release.json" PLICA_INSTALL_DIR="$1" bash < "${3:-$script}" \
     > "$work/out.txt" 2>&1; then echo 0; else echo $?; fi
 }
+said() { grep -q "$1" "$work/out.txt"; }
 
 stub() { # stub <name> <body>: a command that runs <body> before (or instead of) the real one
   mkdir -p "$work/stubs-$1"
@@ -83,11 +87,61 @@ check "a bad signature keeps the old app" is_old "$d"
 check "a bad signature leaves nothing behind" no_leftovers "$d"
 
 d="$work/swap-fails"; install_old "$d"
-# mv works, except putting the new app in place. (The single quotes are meant: the stub expands $1.)
+# mv works, except moving the new app in. (The single quotes are meant: the stubs expand their arguments.)
 # shellcheck disable=SC2016
-check "a failed swap fails" test "$(run "$d" "$(stub mv 'case "$1" in *.installing) exit 1 ;; esac; exec /bin/mv "$@"')")" != 0
+check "a failed swap fails" test "$(run "$d" "$(stub mv 'case "$1" in */new/Plica.app) exit 1 ;; esac; exec /bin/mv "$@"')")" != 0
 check "a failed swap puts the old app back" is_old "$d"
 check "a failed swap leaves nothing behind" no_leftovers "$d"
+
+d="$work/putback-fails"; install_old "$d"
+# shellcheck disable=SC2016
+check "a failed put-back fails" test "$(run "$d" "$(stub mv 'case "$1" in */new/Plica.app|*/old/Plica.app) exit 1 ;; esac; exec /bin/mv "$@"')")" != 0
+kept="$(compgen -G "$d/.plica-install.*/old/Plica.app" || true)"
+check "a failed put-back keeps the old app" test -n "$kept" -a -f "$kept/Contents/marker"
+check "a failed put-back says where the old app is" said "it's at $kept"
+
+d="$work/interrupted"; install_old "$d"
+# Ctrl-C while the new app is being moved in.
+# shellcheck disable=SC2016
+check "an interrupted swap fails" test "$(run "$d" "$(stub mv 'case "$1" in */new/Plica.app) kill -INT $PPID; sleep 1; exit 1 ;; esac; exec /bin/mv "$@"')")" != 0
+check "an interrupted swap puts the old app back" is_old "$d"
+check "an interrupted swap leaves nothing behind" no_leftovers "$d"
+
+d="$work/cut-off"; install_old "$d"
+# A download of the script that stops before its last line (main "$@") runs nothing.
+sed '$d' "$script" > "$work/cut.sh"
+check "a cut-off script exits" test "$(run "$d" "" "$work/cut.sh")" = 0
+check "a cut-off script changes nothing" is_old "$d"
+check "a cut-off script leaves nothing behind" no_leftovers "$d"
+
+d="$work/running"; install_old "$d"
+# The installed Plica is running. A link to sleep stands in for it (a copy would fail its signature check).
+# With PLICA_INSTALL_DIR set the script doesn't try to quit it, so it must refuse.
+mkdir -p "$d/Plica.app/Contents/MacOS"
+ln -s /bin/sleep "$d/Plica.app/Contents/MacOS/plica"
+"$d/Plica.app/Contents/MacOS/plica" 60 &
+fake=$!
+check "a running Plica stops the install" test "$(run "$d")" != 0
+check "a running Plica is said to be running" said "still running"
+check "a running Plica's app is unchanged" is_old "$d"
+check "a running Plica leaves nothing behind" no_leftovers "$d"
+kill "$fake"; wait "$fake" 2>/dev/null || true; fake=""
+# Another copy of Plica running elsewhere (a dev build) doesn't count.
+mkdir -p "$work/elsewhere/Plica.app/Contents/MacOS"
+ln -s /bin/sleep "$work/elsewhere/Plica.app/Contents/MacOS/plica"
+"$work/elsewhere/Plica.app/Contents/MacOS/plica" 60 &
+fake=$!
+check "a Plica running elsewhere doesn't stop the install" test "$(run "$d")" = 0
+kill "$fake"; wait "$fake" 2>/dev/null || true; fake=""
+
+d="$work/stuck-old"; install_old "$d"
+# An old app this user can't delete (installed by another admin): the update still succeeds and says so,
+# and the next update isn't blocked by what was left.
+chmod a-w "$d/Plica.app/Contents"
+check "an undeletable old app still updates" test "$(run "$d")" = 0
+check "an undeletable old app is replaced" is_new "$d"
+check "an undeletable old app is mentioned" said "you can delete it"
+check "the next update after it works too" test "$(run "$d")" = 0
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed. Last installer output:"
