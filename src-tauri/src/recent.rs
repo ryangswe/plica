@@ -38,28 +38,36 @@ const WORK_DIRS: &[&str] =
     &["Workspace", "workspace", "Projects", "projects", "Developer", "Code", "code", "src", "dev", "repos", "git", "GitHub", "Documents/GitHub"];
 
 /// The folders to scan: `recentFolders` from settings (a list of paths, `~` allowed), else Claude
-/// Code's plans and whichever common code folders exist.
-pub fn roots(home: &Path, configured: Option<Vec<String>>) -> Vec<PathBuf> {
+/// Code's plans and whichever common code folders exist. Also returns the folders named in
+/// `recentFolders` that don't exist (a missing default folder is normal and isn't returned).
+pub fn roots(home: &Path, configured: Option<Vec<String>>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let expand = |s: &str| match s.strip_prefix("~/") {
         Some(rest) => home.join(rest),
         None if s == "~" => home.to_path_buf(),
         None => PathBuf::from(s),
     };
-    let candidates: Vec<PathBuf> = match configured.filter(|c| !c.is_empty()) {
+    let configured = configured.filter(|c| !c.is_empty());
+    let report_missing = configured.is_some();
+    let candidates: Vec<PathBuf> = match configured {
         Some(list) => list.iter().map(|s| expand(s)).collect(),
         None => std::iter::once(home.join(".claude/plans")).chain(WORK_DIRS.iter().map(|d| home.join(d))).collect(),
     };
     let mut seen = Vec::new();
-    let mut out = Vec::new();
+    let (mut out, mut missing) = (Vec::new(), Vec::new());
     for dir in candidates {
         // The same folder twice (a case-insensitive disk: Workspace = workspace) is scanned once.
-        let Ok(real) = dir.canonicalize() else { continue };
-        if real.is_dir() && !seen.contains(&real) {
-            seen.push(real);
-            out.push(dir);
+        match dir.canonicalize() {
+            Ok(real) if real.is_dir() => {
+                if !seen.contains(&real) {
+                    seen.push(real);
+                    out.push(dir);
+                }
+            }
+            _ if report_missing => missing.push(dir),
+            _ => {}
         }
     }
-    out
+    (out, missing)
 }
 
 fn is_doc(p: &Path) -> bool {
@@ -70,12 +78,30 @@ fn skip_dir(name: &str) -> bool {
     SKIP_DIRS.contains(&name) || name.ends_with(".egg-info")
 }
 
+/// What a scan found, and what it couldn't search.
+#[derive(Debug, Default)]
+pub struct Walk {
+    /// Document files and their change times.
+    pub files: Vec<(PathBuf, SystemTime)>,
+    /// Folders that couldn't be opened (no permission, a disk error).
+    pub unreadable: Vec<PathBuf>,
+    /// Folders left out because the time budget ran out.
+    pub unvisited: usize,
+}
+
 /// Document files under `roots` changed since `since`, with their change times. Symlinks are not
 /// followed (a link to an external drive or a parent folder would be slow or loop).
-pub fn walk(roots: &[PathBuf], since: SystemTime) -> Vec<(PathBuf, SystemTime)> {
+pub fn walk(roots: &[PathBuf], since: SystemTime) -> Walk {
+    walk_within(roots, since, BUDGET)
+}
+
+/// `walk`, stopping after `budget`: folders found after that are counted, not searched.
+fn walk_within(roots: &[PathBuf], since: SystemTime, budget: Duration) -> Walk {
     let queue = Mutex::new(roots.to_vec());
     let busy = AtomicUsize::new(0);
     let found = Mutex::new(Vec::new());
+    let unreadable = Mutex::new(Vec::new());
+    let unvisited = AtomicUsize::new(0);
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     std::thread::scope(|s| {
@@ -97,30 +123,39 @@ pub fn walk(roots: &[PathBuf], since: SystemTime) -> Vec<(PathBuf, SystemTime)> 
                     }
                 };
                 let (mut dirs, mut files) = (Vec::new(), Vec::new());
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let Ok(kind) = entry.file_type() else { continue };
-                        let path = entry.path();
-                        if kind.is_dir() {
-                            if !skip_dir(&entry.file_name().to_string_lossy()) {
-                                dirs.push(path);
-                            }
-                        } else if kind.is_file() && is_doc(&path) {
-                            if let Some(t) = entry.metadata().ok().and_then(|m| m.modified().ok()).filter(|t| *t >= since) {
-                                files.push((path, t));
+                match std::fs::read_dir(&dir) {
+                    Ok(entries) => {
+                        for entry in entries.flatten() {
+                            let Ok(kind) = entry.file_type() else { continue };
+                            let path = entry.path();
+                            if kind.is_dir() {
+                                if !skip_dir(&entry.file_name().to_string_lossy()) {
+                                    dirs.push(path);
+                                }
+                            } else if kind.is_file() && is_doc(&path) {
+                                if let Some(t) = entry.metadata().ok().and_then(|m| m.modified().ok()).filter(|t| *t >= since) {
+                                    files.push((path, t));
+                                }
                             }
                         }
                     }
+                    // Removed while we looked (a deleted worktree): nothing was missed.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => unreadable.lock().unwrap().push(dir),
                 }
-                if start.elapsed() < BUDGET {
+                if start.elapsed() < budget {
                     queue.lock().unwrap().extend(dirs);
+                } else {
+                    unvisited.fetch_add(dirs.len(), Ordering::SeqCst);
                 }
                 found.lock().unwrap().extend(files);
                 busy.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
-    found.into_inner().unwrap()
+    let mut unreadable = unreadable.into_inner().unwrap();
+    unreadable.sort();
+    Walk { files: found.into_inner().unwrap(), unreadable, unvisited: unvisited.into_inner() }
 }
 
 /// Leave out files written in bursts (`BURST` or more within a second of each other), then sort the
@@ -148,10 +183,7 @@ pub fn drop_bursts(mut files: Vec<(PathBuf, SystemTime)>) -> Vec<(PathBuf, Syste
 /// folder itself (with `~` for home) when the file sits at its top.
 fn detail(path: &Path, roots: &[PathBuf], home: &Path) -> String {
     let parent = path.parent().unwrap_or(path);
-    let tilde = |p: &Path| match p.strip_prefix(home) {
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => p.display().to_string(),
-    };
+    let tilde = |p: &Path| tilde(p, home);
     let root = roots.iter().filter(|r| parent.starts_with(r)).max_by_key(|r| r.components().count());
     match root.map(|r| (r, parent.strip_prefix(r))) {
         Some((r, Ok(rel))) if rel.as_os_str().is_empty() => tilde(r),
@@ -160,19 +192,56 @@ fn detail(path: &Path, roots: &[PathBuf], home: &Path) -> String {
     }
 }
 
-/// The recent-changes list for these folders, or None when nothing changed lately.
-pub fn list(roots: &[PathBuf], home: &Path, now: SystemTime) -> Option<FileList> {
+/// A path with `~` for home.
+fn tilde(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+/// What the scan couldn't search, for the user, or None when it searched everything: folders from
+/// `recentFolders` that don't exist, folders it couldn't open, and folders left when time ran out.
+pub fn gaps(missing: &[PathBuf], walk: &Walk, home: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    let folders = |n: usize| if n == 1 { "1 folder".to_string() } else { format!("{n} folders") };
+    if !missing.is_empty() {
+        let n = missing.len();
+        let names: Vec<String> = missing.iter().take(3).map(|p| tilde(p, home)).collect();
+        let more = if n > 3 { format!(", and {} more", n - 3) } else { String::new() };
+        parts.push(format!("Couldn't find {} from \"recentFolders\" in Plica's settings.json: {}{more}.", folders(n), names.join(", ")));
+    }
+    if let Some(first) = walk.unreadable.first() {
+        let n = walk.unreadable.len();
+        let which = if n == 1 { tilde(first, home) } else { format!("{}, such as {}", folders(n), tilde(first, home)) };
+        parts.push(format!("Couldn't open {which}."));
+    }
+    if walk.unvisited > 0 {
+        parts.push(format!(
+            "Stopped after {} seconds with {} not searched; to search fewer, list the folders you want in \"recentFolders\" in Plica's settings.json.",
+            BUDGET.as_secs(),
+            folders(walk.unvisited)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The recent-changes list for these folders (None when nothing changed lately) and what the scan
+/// couldn't search.
+pub fn list(roots: &[PathBuf], home: &Path, now: SystemTime) -> (Option<FileList>, Walk) {
     let since = now.checked_sub(Duration::from_secs(DAYS * 86_400)).unwrap_or(UNIX_EPOCH);
-    let mut files = drop_bursts(walk(roots, since));
+    let mut walk = walk(roots, since);
+    let mut files = drop_bursts(std::mem::take(&mut walk.files));
     files.truncate(LIMIT);
     if files.is_empty() {
-        return None;
+        return (None, walk);
     }
     let recent = files
         .iter()
         .map(|(p, t)| Recent { detail: detail(p, roots, home), modified: t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 })
         .collect();
-    Some(FileList { folder: None, files: files.into_iter().map(|(p, _)| p).collect(), recent: Some(recent) })
+    (Some(FileList { folder: None, files: files.into_iter().map(|(p, _)| p).collect(), recent: Some(recent) }), walk)
 }
 
 /// Scan and show the list: in the window that already shows Recent Changes (refreshing it), else in
@@ -180,18 +249,14 @@ pub fn list(roots: &[PathBuf], home: &Path, now: SystemTime) -> Option<FileList>
 /// off the main thread.
 pub fn open(app: &AppHandle, from: Option<String>) {
     let Ok(home) = app.path().home_dir() else { return };
-    let roots = roots(&home, crate::settings::recent_folders(app));
+    let (roots, missing) = roots(&home, crate::settings::recent_folders(app));
     if let Some(label) = &from {
         crate::notify(app, Some(label), "Looking for recent changes…");
     }
-    let Some(list) = list(&roots, &home, SystemTime::now()) else {
-        let names: Vec<String> = roots.iter().map(|r| detail(&r.join("x"), &[], &home)).collect();
-        let msg = if names.is_empty() {
-            "No folders to look in. Add some to \"recentFolders\" in Plica's settings.json.".to_string()
-        } else {
-            format!("No Markdown or text files changed in the last {DAYS} days in {}.", names.join(", "))
-        };
-        crate::notify(app, from.as_deref(), &msg);
+    let (list, walk) = list(&roots, &home, SystemTime::now());
+    let gaps = gaps(&missing, &walk, &home);
+    let Some(list) = list else {
+        crate::notify(app, from.as_deref(), &nothing_found(&roots, gaps.as_deref(), &home));
         return;
     };
     let target = from.filter(|label| {
@@ -200,7 +265,23 @@ pub fn open(app: &AppHandle, from: Option<String>) {
         let already = windows.values().any(|w| w.list.as_ref().is_some_and(|l| l.recent.is_some()));
         !already && windows.get(label).is_some_and(|w| w.current.is_none() && w.pending.is_none() && w.list.is_none())
     });
-    crate::open_list(app, list, target);
+    let label = crate::open_list(app, list, target);
+    if let Some(gaps) = gaps {
+        crate::notify(app, label.as_deref(), &format!("Recent Changes may be missing files. {gaps}"));
+    }
+}
+
+/// The message when the scan found nothing. It only says nothing changed when it searched everything.
+fn nothing_found(roots: &[PathBuf], gaps: Option<&str>, home: &Path) -> String {
+    let names: Vec<String> = roots.iter().map(|r| tilde(r, home)).collect();
+    match (names.is_empty(), gaps) {
+        (true, None) => "No folders to look in. Add some to \"recentFolders\" in Plica's settings.json.".to_string(),
+        (true, Some(gaps)) => format!("No folders to look in. {gaps}"),
+        (false, None) => format!("No Markdown or text files changed in the last {DAYS} days in {}.", names.join(", ")),
+        (false, Some(gaps)) => {
+            format!("Found no Markdown or text files changed in the last {DAYS} days in {}, but the search wasn't complete. {gaps}", names.join(", "))
+        }
+    }
 }
 
 #[tauri::command]
@@ -243,7 +324,9 @@ mod tests {
         File::options().write(true).open(dir.join("repo/old.md")).unwrap().set_modified(at(1000)).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("repo"), dir.join("repo/docs/loop")).unwrap();
-        let mut found: Vec<_> = walk(std::slice::from_ref(&dir), at(2000)).into_iter().map(|(p, _)| p.strip_prefix(&dir).unwrap().to_path_buf()).collect();
+        let w = walk(std::slice::from_ref(&dir), at(2000));
+        assert!(w.unreadable.is_empty() && w.unvisited == 0);
+        let mut found: Vec<_> = w.files.into_iter().map(|(p, _)| p.strip_prefix(&dir).unwrap().to_path_buf()).collect();
         found.sort();
         assert_eq!(found, vec![PathBuf::from("repo/.claude/worktrees/x/plan.md"), "repo/docs/notes.TXT".into()]);
         fs::remove_dir_all(&dir).unwrap();
@@ -255,10 +338,12 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(home.join(".claude/plans")).unwrap();
         fs::create_dir_all(home.join("Projects")).unwrap();
-        let got = roots(&home, None);
+        let (got, missing) = roots(&home, None);
         assert!(got.contains(&home.join(".claude/plans")));
         assert_eq!(got.iter().filter(|r| r.to_string_lossy().to_lowercase().ends_with("projects")).count(), 1);
-        assert_eq!(roots(&home, Some(vec!["~/Projects".into(), "/nope".into()])), vec![home.join("Projects")]);
+        assert!(missing.is_empty(), "a missing default folder is normal: {missing:?}");
+        // A folder named in recentFolders that doesn't exist is reported, not silently dropped.
+        assert_eq!(roots(&home, Some(vec!["~/Projects".into(), "/nope".into()])), (vec![home.join("Projects")], vec![PathBuf::from("/nope")]));
         fs::remove_dir_all(&home).unwrap();
     }
 
@@ -271,15 +356,69 @@ mod tests {
         assert_eq!(detail(Path::new("/elsewhere/a.md"), &roots, home), "/elsewhere");
     }
 
+    #[test]
+    fn counts_folders_left_when_time_runs_out() {
+        let dir = std::env::temp_dir().join(format!("plica-test-recent-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["a/deep", "b", "c"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        fs::write(dir.join("top.md"), "x").unwrap();
+        fs::write(dir.join("a/deep/later.md"), "x").unwrap();
+        // No time at all: the folder given is read, the three inside it are counted, not searched.
+        let w = walk_within(std::slice::from_ref(&dir), at(0), Duration::ZERO);
+        assert_eq!((w.files.len(), w.unvisited), (1, 3));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_folders_it_cannot_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("plica-test-recent-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("locked")).unwrap();
+        fs::write(dir.join("locked/secret.md"), "x").unwrap();
+        fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let w = walk(std::slice::from_ref(&dir), at(0));
+        fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(w.files.is_empty());
+        assert_eq!(w.unreadable, vec![dir.join("locked")]);
+    }
+
+    #[test]
+    fn says_what_it_could_not_search() {
+        let home = Path::new("/u");
+        let complete = Walk::default();
+        assert_eq!(gaps(&[], &complete, home), None);
+        let roots = [PathBuf::from("/u/Workspace")];
+        assert_eq!(nothing_found(&roots, None, home), "No Markdown or text files changed in the last 7 days in ~/Workspace.");
+        // A partial search never claims nothing changed.
+        let partial = Walk { unreadable: vec!["/u/Workspace/a".into(), "/u/Workspace/b".into()], unvisited: 40, ..Default::default() };
+        let msg = gaps(&[PathBuf::from("/u/Wrokspace")], &partial, home).unwrap();
+        assert_eq!(
+            msg,
+            "Couldn't find 1 folder from \"recentFolders\" in Plica's settings.json: ~/Wrokspace. \
+             Couldn't open 2 folders, such as ~/Workspace/a. \
+             Stopped after 8 seconds with 40 folders not searched; to search fewer, list the folders you want in \"recentFolders\" in Plica's settings.json."
+        );
+        let found = nothing_found(&roots, Some(&msg), home);
+        assert!(found.starts_with("Found no Markdown or text files changed in the last 7 days in ~/Workspace, but the search wasn't complete. Couldn't find"), "{found}");
+        let one = Walk { unreadable: vec!["/u/Workspace/a".into()], ..Default::default() };
+        assert_eq!(gaps(&[], &one, home).unwrap(), "Couldn't open ~/Workspace/a.");
+        assert_eq!(nothing_found(&[], Some("Couldn't find 1 folder."), home), "No folders to look in. Couldn't find 1 folder.");
+    }
+
     /// Times a scan of this machine's real folders: `cargo test scan_real -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn scan_real() {
         let home = PathBuf::from(std::env::var("HOME").unwrap());
-        let roots = roots(&home, None);
+        let (roots, _) = roots(&home, None);
         let t = Instant::now();
-        let list = list(&roots, &home, SystemTime::now());
-        println!("roots {roots:?}\n{} files in {:?}", list.as_ref().map_or(0, |l| l.files.len()), t.elapsed());
+        let (list, walk) = list(&roots, &home, SystemTime::now());
+        println!("roots {roots:?}\n{} files in {:?}; {}", list.as_ref().map_or(0, |l| l.files.len()), t.elapsed(), gaps(&[], &walk, &home).unwrap_or_default());
         for (p, r) in list.iter().flat_map(|l| l.files.iter().zip(l.recent.as_ref().unwrap())).take(15) {
             println!("{}  [{}]", p.display(), r.detail);
         }
