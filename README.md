@@ -103,7 +103,8 @@ Plica registers itself for Markdown, JSON, CSV/TSV, notebooks, logs, diffs and M
 Plica (on macOS also **File → Open Folder…**). You get one window with the files listed on the left in Finder's
 name order; click one, or use the arrow keys, to show it. To give a file a window of its own, Cmd/Ctrl-click
 it, drag it out of the window, or right-click it → Open in New Window. Only the folder's own text files are
-listed: subfolders, hidden files and files that aren't text are left out. Prefer tabs? On macOS,
+listed: subfolders, hidden files and files that aren't text are left out, and a note names any file Plica
+couldn't read. Prefer tabs? On macOS,
 Window → **Open Groups of Files as Tabs** opens one tab per file instead.
 
 <p align="center">
@@ -115,7 +116,8 @@ button on the start screen) lists the Markdown and text files
 changed in the last 7 days, newest first, with their folder and when they changed. It looks in
 `~/.claude/plans` and the usual code folders (`~/Workspace`, `~/Projects`, `~/Developer`, `~/code`…), skipping
 dependencies and build output. Files written dozens at a time (a git checkout or a copy) are left out. To choose
-the folders, add `"recentFolders": ["~/work", "~/notes"]` to Plica's `settings.json`. Run it again to refresh
+the folders, add `"recentFolders": ["~/work", "~/notes"]` to Plica's `settings.json`. If it can't open a folder,
+can't find one you listed, or runs out of time (it stops after 8 seconds), it says so. Run it again to refresh
 the list.
 
 **Links.** Web links open in your browser. Links to other files open them in Plica, including the
