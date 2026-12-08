@@ -14,7 +14,7 @@ All notable changes to Plica are listed here. The format follows
   next to the old one before they're swapped, and the old one stays if anything fails, including when Plica
   won't quit. The downloads now give up after a time limit instead of hanging.
 - File → Recent Changes no longer says "No Markdown or text files changed" when it couldn't search everything.
-  It now names folders it couldn't open, folders in `recentFolders` that don't exist, and how many folders were
+  It now names folders it couldn't open, folders in `recentFolders` it can't use, and how many folders were
   left when its 8-second limit ran out, including when it did find files.
 - Opening several files or a folder no longer calls a file Plica couldn't read (no permission, or deleted in the
   meantime) "not text". Those are listed separately with the reason, and so is a folder Plica can't open.

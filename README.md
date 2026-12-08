@@ -117,7 +117,7 @@ changed in the last 7 days, newest first, with their folder and when they change
 `~/.claude/plans` and the usual code folders (`~/Workspace`, `~/Projects`, `~/Developer`, `~/code`…), skipping
 dependencies and build output. Files written dozens at a time (a git checkout or a copy) are left out. To choose
 the folders, add `"recentFolders": ["~/work", "~/notes"]` to Plica's `settings.json`. If it can't open a folder,
-can't find one you listed, or runs out of time (it stops after 8 seconds), it says so. Run it again to refresh
+can't use one you listed, or runs out of time (it stops after 8 seconds), it says so. Run it again to refresh
 the list.
 
 **Links.** Web links open in your browser. Links to other files open them in Plica, including the
