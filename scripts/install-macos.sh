@@ -23,14 +23,16 @@ esac
 
 tmp="$(mktemp -d)"
 mnt="$tmp/mnt"
+staged="" # the new app, copied next to the old one under another name until it's checked
 cleanup() {
   if [ -d "$mnt" ]; then hdiutil detach -quiet "$mnt" 2>/dev/null || true; fi
+  if [ -n "$staged" ]; then rm -rf "$staged"; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
 
 echo "Finding the latest Plica release..."
-curl -fsSL "$api" -o "$tmp/release.json" || fail "couldn't reach GitHub ($api)"
+curl -fsSL --connect-timeout 15 --max-time 60 "$api" -o "$tmp/release.json" || fail "couldn't reach GitHub ($api)"
 
 # Pick the .dmg for this Mac: its name, download URL and SHA-256 (JSON parsed with macOS's own JavaScript).
 read -r tag name url digest < <(osascript -l JavaScript - "$tmp/release.json" "$arch" <<'JS'
@@ -47,7 +49,7 @@ JS
 [ -n "${digest:-}" ] || fail "GitHub didn't list a SHA-256 for $name, so it can't be checked"
 
 echo "Downloading $name ($tag)..."
-curl -fL --progress-bar "$url" -o "$tmp/$name" || fail "download failed"
+curl -fL --progress-bar --connect-timeout 15 --max-time 600 "$url" -o "$tmp/$name" || fail "download failed"
 actual="$(shasum -a 256 "$tmp/$name" | cut -d' ' -f1)"
 [ "$actual" = "$digest" ] || fail "$name doesn't match the SHA-256 GitHub lists for it; nothing was installed"
 
@@ -60,15 +62,32 @@ if [ -z "${PLICA_INSTALL_DIR:-}" ] && [ ! -w "$dir" ]; then
 fi
 mkdir -p "$dir"
 
+# Copy and check the new app before touching the installed one, so a failure leaves it as it was.
+staged="$dir/.Plica.app.installing"
+rm -rf "$staged"
+ditto "$mnt/Plica.app" "$staged" || fail "couldn't copy Plica into $dir; the installed Plica (if any) is unchanged"
+xattr -dr com.apple.quarantine "$staged" 2>/dev/null || true
+codesign --verify --deep --strict "$staged" 2>/dev/null \
+  || fail "the new app's signature doesn't check out; the installed Plica (if any) is unchanged"
+
 if [ -z "${PLICA_INSTALL_DIR:-}" ] && pgrep -qx plica; then
   echo "Quitting the running Plica..."
   osascript -e 'tell application id "dev.plica.viewer" to quit' >/dev/null 2>&1 || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -qx plica || break; sleep 0.5; done
+  if pgrep -qx plica; then fail "Plica is still running; quit it (Cmd+Q) and run this again. Nothing was changed"; fi
 fi
 
-rm -rf "$dir/Plica.app"
-ditto "$mnt/Plica.app" "$dir/Plica.app"
-xattr -dr com.apple.quarantine "$dir/Plica.app" 2>/dev/null || true
-codesign --verify --deep --strict "$dir/Plica.app" 2>/dev/null || fail "the installed app's signature doesn't check out"
+# Swap: move the old app aside, put the new one in place, and put the old one back if that fails.
+old="$dir/.Plica.app.old"
+rm -rf "$old"
+if [ -e "$dir/Plica.app" ]; then
+  mv "$dir/Plica.app" "$old" || fail "couldn't replace $dir/Plica.app; it is unchanged"
+fi
+if ! mv "$staged" "$dir/Plica.app"; then
+  if [ -e "$old" ]; then mv "$old" "$dir/Plica.app"; fi
+  fail "couldn't put the new Plica in place; the old one is back"
+fi
+staged=""
+rm -rf "$old"
 
 echo "Installed Plica ${tag#v} in $dir/Plica.app"
