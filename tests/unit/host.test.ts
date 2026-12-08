@@ -54,16 +54,11 @@ describe("tauri host", () => {
     ]);
   });
 
-  it("says once per file that it can't be watched", async () => {
+  it("says when a file can't be watched", async () => {
     const { host, notices } = await hostWith({ watch_file: "network drive" });
     host.watch("/n/a.md", () => {});
     await flush();
-    host.watch("/n/a.md", () => {}); // a reload watches it again
-    await flush();
     expect(notices).toEqual(["Plica can't watch this file, so it won't reload when it changes: Error: network drive"]);
-    host.watch("/n/b.md", () => {});
-    await flush();
-    expect(notices).toHaveLength(2);
   });
 
   it("stays quiet when calls succeed", async () => {

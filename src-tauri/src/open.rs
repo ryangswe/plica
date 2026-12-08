@@ -92,16 +92,14 @@ pub fn open_for_tabs(app: &AppHandle, files: Vec<PathBuf>, into_existing: bool) 
 }
 
 /// Open `path` in a window other than `from`: another one already showing it, else a new one (at `at`).
-pub fn open_elsewhere(app: &AppHandle, from: &str, path: PathBuf, at: Option<(f64, f64)>) {
+pub fn open_elsewhere(app: &AppHandle, from: &str, path: PathBuf, at: Option<(f64, f64)>) -> tauri::Result<()> {
     let other = window_showing_except(&app.state::<AppState>().windows.lock().unwrap(), &path, Some(from));
     if let Some(w) = other.and_then(|label| app.get_webview_window(&label)) {
         let _ = w.unminimize();
         let _ = w.set_focus();
-        return;
+        return Ok(());
     }
-    if let Err(e) = create_window_with(app, Some(path), None, WindowOpts { at, ..Default::default() }) {
-        eprintln!("failed to open window: {e}");
-    }
+    create_window_with(app, Some(path), None, WindowOpts { at, ..Default::default() }).map(|_| ())
 }
 
 /// Open each path in its own window (or the one already showing it).

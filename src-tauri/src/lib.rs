@@ -179,9 +179,10 @@ fn select_tab(window: WebviewWindow, n: usize) {
 /// Cmd/Ctrl-click on a link or a listed file, or a file dragged out of the list: open it in a window of
 /// its own (or focus another window already showing it). `x`/`y`: where it was dropped, in screen points.
 #[tauri::command]
-fn open_window(window: WebviewWindow, path: String, x: Option<f64>, y: Option<f64>) {
+fn open_window(window: WebviewWindow, path: String, x: Option<f64>, y: Option<f64>) -> Result<(), String> {
     let at = x.zip(y);
-    open::open_elsewhere(window.app_handle(), window.label(), PathBuf::from(path), at);
+    // The page says when this fails (host.ts).
+    open::open_elsewhere(window.app_handle(), window.label(), PathBuf::from(path), at).map_err(|e| e.to_string())
 }
 
 /// The file a window currently shows.

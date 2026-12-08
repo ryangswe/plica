@@ -223,8 +223,6 @@ export async function createTauriHost(): Promise<Host> {
   // Calls nobody waits on still say when they fail: as a notice once init has a window to show it in.
   let report: (msg: string) => void = (msg) => console.error(msg);
   const failed = (what: string) => (err: unknown) => report(`${what}: ${String(err)}`);
-  // Opening or reloading a file watches it again: say a watch failed once per file, not every time.
-  let unwatchable: string | null = null;
 
   return {
     kind: "tauri",
@@ -274,15 +272,8 @@ export async function createTauriHost(): Promise<Host> {
     },
     watch(path, onChange) {
       changeHandler = onChange;
-      invoke("watch_file", { path }).then(
-        () => (unwatchable = null),
-        (err) => {
-          // Some disks can't be watched (network drives etc.): the file still shows, it just won't reload.
-          if (unwatchable === path) return;
-          unwatchable = path;
-          failed("Plica can't watch this file, so it won't reload when it changes")(err);
-        },
-      );
+      // Some disks can't be watched (network drives etc.): the file still shows, it just won't reload.
+      invoke("watch_file", { path }).catch(failed("Plica can't watch this file, so it won't reload when it changes"));
     },
     assetUrl(path) {
       return convertFileSrc(path);

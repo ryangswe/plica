@@ -410,15 +410,29 @@ fn open_in_editor(app: &AppHandle, label: &str, bundle_id: &str, path: &Path) {
     let _ = app.emit_to(EventTarget::webview_window(label), "notice", format!("Opening in {name}…"));
     let mut cmd = Command::new("open");
     cmd.arg("-b").arg(bundle_id).arg(path);
-    let (app, label) = (app.clone(), label.to_string());
+    let (app, label, path, bundle) = (app.clone(), label.to_string(), path.to_path_buf(), bundle_id.to_string());
     // `open` returns once the editor has the file (or failed to); off the main thread.
     std::thread::spawn(move || {
         if let Err(why) = run(cmd) {
-            // Let the user try again right away.
-            *LAST_EDITOR_OPEN.lock().unwrap() = None;
-            let _ = app.emit_to(EventTarget::webview_window(label), "notice", format!("Couldn't open it in {name}: {why}"));
+            // Let the user try again right away, unless the guard is already about a newer open.
+            let mut last = LAST_EDITOR_OPEN.lock().unwrap();
+            if last.as_ref().is_some_and(|(p, t)| *p == path && *t == now) {
+                *last = None;
+            }
+            drop(last);
+            let _ = app.emit_to(EventTarget::webview_window(label), "notice", editor_failure(name, &bundle, &why));
         }
     });
+}
+
+/// The notice when `open -b` failed. When it couldn't find the app, LaunchServices' own words are long
+/// and technical (they name the bundle id), so say it plainly.
+fn editor_failure(name: &str, bundle_id: &str, why: &str) -> String {
+    if why.contains(bundle_id) {
+        format!("Couldn't open it in {name}: it doesn't seem to be installed.")
+    } else {
+        format!("Couldn't open it in {name}: {why}")
+    }
 }
 
 /// Run a command to the end: Err with the first line it printed to stderr (or its exit status) when
@@ -482,7 +496,9 @@ mod tests {
         // What the menu runs, with an app that isn't installed: `open` fails and says so.
         let mut open = Command::new("open");
         open.arg("-b").arg("dev.plica.no-such-editor").arg("/");
-        assert!(run(open).unwrap_err().contains("dev.plica.no-such-editor"));
+        let why = run(open).unwrap_err();
+        assert_eq!(editor_failure("VS Code", "dev.plica.no-such-editor", &why), "Couldn't open it in VS Code: it doesn't seem to be installed.");
+        assert_eq!(editor_failure("VS Code", "com.microsoft.VSCode", "Permission denied"), "Couldn't open it in VS Code: Permission denied");
     }
 
     #[test]
