@@ -10,6 +10,9 @@ All notable changes to Plica are listed here. The format follows
 - A typo in a hand-edited `settings.json` no longer loses your other settings. Plica used to read a file it
   couldn't parse as empty and save over it; it now leaves the file alone, uses the defaults, and says once
   what's wrong and where. Settings are also saved atomically.
+- macOS install script: a failed update no longer leaves you without Plica. The new app is copied and checked
+  next to the old one before they're swapped, and the old one stays if anything fails, including when Plica
+  won't quit. The downloads now give up after a time limit instead of hanging.
 
 ### Added
 
