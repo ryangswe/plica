@@ -179,9 +179,10 @@ fn select_tab(window: WebviewWindow, n: usize) {
 /// Cmd/Ctrl-click on a link or a listed file, or a file dragged out of the list: open it in a window of
 /// its own (or focus another window already showing it). `x`/`y`: where it was dropped, in screen points.
 #[tauri::command]
-fn open_window(window: WebviewWindow, path: String, x: Option<f64>, y: Option<f64>) {
+fn open_window(window: WebviewWindow, path: String, x: Option<f64>, y: Option<f64>) -> Result<(), String> {
     let at = x.zip(y);
-    open::open_elsewhere(window.app_handle(), window.label(), PathBuf::from(path), at);
+    // The page says when this fails (host.ts).
+    open::open_elsewhere(window.app_handle(), window.label(), PathBuf::from(path), at).map_err(|e| e.to_string())
 }
 
 /// The file a window currently shows.
@@ -242,8 +243,18 @@ fn create_window_with(app: &AppHandle, path: Option<PathBuf>, list: Option<batch
     } else {
         builder.center()
     };
-    builder.build()?;
+    // A window that failed to build mustn't stay in the state: it would look empty, and the next file
+    // opened would be sent to it and never shown.
+    built(&state.windows, &label, builder.build())?;
     Ok(label)
+}
+
+/// Pass on a window build's result, forgetting the window's state if the build failed.
+fn built<T, E>(windows: &Mutex<HashMap<String, WindowState>>, label: &str, result: Result<T, E>) -> Result<T, E> {
+    if result.is_err() {
+        windows.lock().unwrap().remove(label);
+    }
+    result
 }
 
 /// Show a short message in a window: right away if it's loaded, else once it is. Without a window,
@@ -393,6 +404,17 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::fs::File;
+
+    #[test]
+    fn a_window_that_failed_to_build_leaves_no_state() {
+        let windows = Mutex::new(HashMap::new());
+        windows.lock().unwrap().insert("w1".to_string(), WindowState::default());
+        windows.lock().unwrap().insert("w2".to_string(), WindowState::default());
+        assert_eq!(built(&windows, "w1", Ok::<_, String>(())), Ok(()));
+        assert_eq!(built(&windows, "w2", Err::<(), _>("no display".to_string())), Err("no display".to_string()));
+        let left: Vec<String> = windows.lock().unwrap().keys().cloned().collect();
+        assert_eq!(left, ["w1"]);
+    }
 
     #[test]
     fn startup_skips_empty_window_when_a_file_is_already_open() {
