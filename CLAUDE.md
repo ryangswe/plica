@@ -16,6 +16,7 @@ PRODUCT.md. Never copy those notes into this repo, which is public.
 - `npm run tauri build`: installers for the current OS
 - `tests/macos/smoke.sh`: after installing the built .app on a Mac, checks double-click/open flows and
   native tabs (run it when touching window or file-opening code in `lib.rs`)
+- Workflow check: `python3 .claude/workflow/check.py`
 
 ## Conventions
 
@@ -30,3 +31,56 @@ PRODUCT.md. Never copy those notes into this repo, which is public.
   another module when a file grows past ~500 lines.
 - Update plica-docs/HANDOFF.md (status + roadmap) when you finish something on it, and commit/push that
   repo too.
+
+## Working agreements
+
+- **Never change files on the default branch** (`main`). Branch first (`git checkout -b <slug>`).
+  `.claude/hooks/guard-default-branch.py` blocks edits, `git commit` and pushes to it as a backstop,
+  but does not judge other shell writes (`sed -i`, `>>`).
+- Stage explicit paths; never `git add .` or a whole directory.
+- Product decisions go in plica-docs/PRODUCT.md, as above. Process and tooling decisions a later
+  session could plausibly reopen go here: one line in the auto-loaded index @docs/decisions.md and
+  the full entry in its `docs/decisions/<theme>.md`. The index header sets the format and budget.
+- **Size the task first, and say which lane in one line.** A *small change* (a few files, easy to
+  revert, and no change to a shared contract, security or privacy posture, or product behaviour)
+  takes the short lane: branch, change, `/checkpoint`, one `reviewer` pass, then a pull request
+  whose description ends with the checkpoint's check records and a `Decision:` line if one was
+  made. No plan, no decisions-record entry, no closeout. Anything bigger, or a small change that
+  grows, takes the full process.
+  A `Decision:` line is promoted to the decisions record only if a later session could reopen it.
+- `CLAUDE.md` loads in every session and is capped at 14 KB by the workflow check. Always-on text
+  is for a rule every session needs; add some only by cutting some. Procedures go in a skill, area
+  rules in `.claude/rules/` with a `paths:` header.
+
+## Owner-only actions
+
+- Merging into `main`.
+- Raising the version. A push to `main` that raises it creates a draft GitHub Release with
+  installers (`.github/workflows/release.yml`), and publishing that draft, which creates the tag,
+  is the owner's too.
+- Changing the repository's settings, secrets or branch rules.
+
+## Review and verification
+
+- Run `/checkpoint` (the `checkpoint` skill) after each step and before asking for a merge.
+- **Two strikes:** when the same test, typecheck or build error survives two fix attempts, stop
+  patching and ask the `reviewer` agent for a root-cause read before a third attempt.
+- Before declaring non-trivial work done, run the `reviewer` agent with fresh context on the task
+  and the diff. Passing tests are not proof. Fix the material findings, re-run the checks.
+- Reproduce a Critical or Major finding before fixing it, preferably as a failing test. One that
+  won't reproduce is recorded as `Unconfirmed: <title> (tried: <what>)` in the pull request, never
+  dropped.
+- **Bugs already on the default branch:** the fix's PR description carries one `Missed by:` line
+  per bug, naming the check that should have caught it, and the fix adds that check (review
+  checklist 7).
+- Ending a session mid-task, switching topic, or past ~300–400k tokens: run `/handoff` (the
+  `handoff` skill), but record the state in plica-docs/HANDOFF.md, not in this public repo. Don't
+  let a conversation be the only place work's state lives.
+- Weekly, at a handoff, or when `.claude/worktrees/` piles up: run `/gc` (the `gc` skill) to remove
+  worktrees and branches whose work is already in the default branch.
+- Use the `Explore` agent (cheap, read-only) for searches that would mean reading across many files,
+  or to fetch one section of a file too large to read whole. Read a file yourself when you know
+  which one you need and it is small enough to read whole.
+
+<!-- Workflow kit (light). `workflow-kit sync` updates the managed files under .claude/; this file
+is the repository's own. -->

@@ -1,0 +1,25 @@
+{
+  "claude_md_max_bytes": 14336,
+  "decisions_index_max_bytes": 20000,
+  "decisions_line_max_chars": 250,
+  "decisions_theme_max_bytes": 40960,
+  "branch_guard_exempt": [],
+  "permissions_deny_opt_out": [],
+  "stop_checks": [
+    {
+      "name": "typecheck",
+      "command": "npm run typecheck",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "lint",
+      "command": "npm run lint",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "unit tests",
+      "command": "npm test",
+      "timeout_seconds": 45
+    }
+  ]
+}

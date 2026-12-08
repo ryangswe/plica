@@ -1,0 +1,21 @@
+# Decisions — Process & tooling
+
+Full rationale for this theme's decisions, newest first. The lean, auto-loaded index is
+`docs/decisions.md`.
+
+---
+
+## 2026-12-08 — Adopted the workflow kit: decisions record, review gates and the workflow check
+
+**Status:** live, indexed
+
+**Context.** The owner's other repositories already use the kit, and its review checklists, checklist 7
+in particular, never reached plica. Plica is in maintenance mode, so the light level fits.
+
+**Decision.** The repository uses the workflow kit (github.com/ryangswe/claude-workflow): a
+committed `.claude/` with agents, skills and a branch guard, this decisions record, and
+`.claude/workflow/check.py` keeping them consistent. The kit's managed files are updated with
+`workflow-kit sync`; `CLAUDE.md` and these docs are the repository's own.
+
+**Rejected.** The full level, which adds planning agents and orchestration rules that a
+maintenance-mode project with one session at a time doesn't need.
