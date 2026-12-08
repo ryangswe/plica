@@ -5,23 +5,25 @@ All notable changes to Plica are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
 ### Fixed
 
-- Open in Editor now says so when the editor couldn't be opened (for example, it was uninstalled), instead of
-  only "Opening in …". Showing a file in its folder, opening a new window, Recent Changes and saving the remote
-  images setting also say when they fail, and Plica says when it can't watch a file for changes.
-- A window that fails to open no longer leaves a placeholder that the next opened file would be sent to.
 - A typo in a hand-edited `settings.json` no longer loses your other settings. Plica used to read a file it
   couldn't parse as empty and save over it; it now leaves the file alone, uses the defaults, and says once
   what's wrong and where. Settings are also saved atomically.
-- macOS install script: a failed update no longer leaves you without Plica. The new app is copied and checked
-  next to the old one before they're swapped, and the old one stays if anything fails, including when Plica
-  won't quit. The downloads now give up after a time limit instead of hanging.
 - File → Recent Changes no longer says "No Markdown or text files changed" when it couldn't search everything.
   It now names folders it couldn't open, folders in `recentFolders` it can't use, and how many folders were
   left when its 8-second limit ran out, including when it did find files.
 - Opening several files or a folder no longer calls a file Plica couldn't read (no permission, or deleted in the
   meantime) "not text". Those are listed separately with the reason, and so is a folder Plica can't open.
+- Open in Editor now says so when the editor couldn't be opened (for example, it was uninstalled), instead of
+  only "Opening in …". Showing a file in its folder, opening a new window, Recent Changes and saving the remote
+  images setting also say when they fail, and Plica says when it can't watch a file for changes.
+- A window that fails to open no longer leaves a placeholder that the next opened file would be sent to.
+- macOS install script: a failed update no longer leaves you without Plica. The new app is copied and checked
+  next to the old one before they're swapped, and the old one stays if anything fails, including when Plica
+  won't quit. The downloads now give up after a time limit instead of hanging.
 
 ### Added
 
@@ -54,6 +56,7 @@ The first release.
 - macOS: native menu bar and tabs, Open Recent, Open in Editor, Default Apps for choosing which file types
   Plica opens, and staying open after the last window closes.
 
-[Unreleased]: https://github.com/ryangswe/plica/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/ryangswe/plica/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/ryangswe/plica/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ryangswe/plica/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ryangswe/plica/releases/tag/v0.1.0
