@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager};
 
-use crate::batch::{FileList, Recent};
+use crate::batch::{why, FileList, Recent, Unreadable};
 use crate::AppState;
 
 /// How far back to look.
@@ -39,8 +39,8 @@ const WORK_DIRS: &[&str] =
 
 /// The folders to scan: `recentFolders` from settings (a list of paths, `~` allowed), else Claude
 /// Code's plans and whichever common code folders exist. Also returns the folders named in
-/// `recentFolders` that don't exist (a missing default folder is normal and isn't returned).
-pub fn roots(home: &Path, configured: Option<Vec<String>>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// `recentFolders` that can't be used, with why (a missing default folder is normal and isn't returned).
+pub fn roots(home: &Path, configured: Option<Vec<String>>) -> (Vec<PathBuf>, Unreadable) {
     let expand = |s: &str| match s.strip_prefix("~/") {
         Some(rest) => home.join(rest),
         None if s == "~" => home.to_path_buf(),
@@ -52,22 +52,27 @@ pub fn roots(home: &Path, configured: Option<Vec<String>>) -> (Vec<PathBuf>, Vec
         Some(list) => list.iter().map(|s| expand(s)).collect(),
         None => std::iter::once(home.join(".claude/plans")).chain(WORK_DIRS.iter().map(|d| home.join(d))).collect(),
     };
-    let mut seen = Vec::new();
-    let (mut out, mut missing) = (Vec::new(), Vec::new());
+    let (mut found, mut unusable): (Vec<(PathBuf, PathBuf)>, Unreadable) = (Vec::new(), Vec::new());
     for dir in candidates {
-        // The same folder twice (a case-insensitive disk: Workspace = workspace) is scanned once.
         match dir.canonicalize() {
-            Ok(real) if real.is_dir() => {
-                if !seen.contains(&real) {
-                    seen.push(real);
-                    out.push(dir);
-                }
-            }
-            _ if report_missing => missing.push(dir),
+            Ok(real) if real.is_dir() => found.push((dir, real)),
+            Ok(_) if report_missing => unusable.push((dir, "not a folder".into())),
+            Err(e) if report_missing => unusable.push((dir, why(&e))),
             _ => {}
         }
     }
-    (out, missing)
+    // The same folder twice (a case-insensitive disk: Workspace = workspace), or a folder inside another
+    // one in the list, is scanned once.
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut kept: Vec<&PathBuf> = Vec::new();
+    for (i, (dir, real)) in found.iter().enumerate() {
+        let inside_another = found.iter().enumerate().any(|(j, (_, other))| j != i && real.starts_with(other) && real != other);
+        if !inside_another && !kept.contains(&real) {
+            kept.push(real);
+            out.push(dir.clone());
+        }
+    }
+    (out, unusable)
 }
 
 fn is_doc(p: &Path) -> bool {
@@ -125,8 +130,12 @@ fn walk_within(roots: &[PathBuf], since: SystemTime, budget: Duration) -> Walk {
                 let (mut dirs, mut files) = (Vec::new(), Vec::new());
                 match std::fs::read_dir(&dir) {
                     Ok(entries) => {
-                        for entry in entries.flatten() {
-                            let Ok(kind) = entry.file_type() else { continue };
+                        let mut partly = false;
+                        for entry in entries {
+                            let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|k| (e, k))) else {
+                                partly = true;
+                                continue;
+                            };
                             let path = entry.path();
                             if kind.is_dir() {
                                 if !skip_dir(&entry.file_name().to_string_lossy()) {
@@ -137,6 +146,9 @@ fn walk_within(roots: &[PathBuf], since: SystemTime, budget: Duration) -> Walk {
                                     files.push((path, t));
                                 }
                             }
+                        }
+                        if partly {
+                            unreadable.lock().unwrap().push(dir.clone());
                         }
                     }
                     // Removed while we looked (a deleted worktree): nothing was missed.
@@ -155,6 +167,7 @@ fn walk_within(roots: &[PathBuf], since: SystemTime, budget: Duration) -> Walk {
     });
     let mut unreadable = unreadable.into_inner().unwrap();
     unreadable.sort();
+    unreadable.dedup();
     Walk { files: found.into_inner().unwrap(), unreadable, unvisited: unvisited.into_inner() }
 }
 
@@ -202,15 +215,15 @@ fn tilde(p: &Path, home: &Path) -> String {
 }
 
 /// What the scan couldn't search, for the user, or None when it searched everything: folders from
-/// `recentFolders` that don't exist, folders it couldn't open, and folders left when time ran out.
-pub fn gaps(missing: &[PathBuf], walk: &Walk, home: &Path) -> Option<String> {
+/// `recentFolders` that can't be used, folders it couldn't open, and folders left when time ran out.
+pub fn gaps(unusable: &[(PathBuf, String)], walk: &Walk, home: &Path) -> Option<String> {
     let mut parts = Vec::new();
     let folders = |n: usize| if n == 1 { "1 folder".to_string() } else { format!("{n} folders") };
-    if !missing.is_empty() {
-        let n = missing.len();
-        let names: Vec<String> = missing.iter().take(3).map(|p| tilde(p, home)).collect();
+    if !unusable.is_empty() {
+        let n = unusable.len();
+        let names: Vec<String> = unusable.iter().take(3).map(|(p, why)| format!("{} ({why})", tilde(p, home))).collect();
         let more = if n > 3 { format!(", and {} more", n - 3) } else { String::new() };
-        parts.push(format!("Couldn't find {} from \"recentFolders\" in Plica's settings.json: {}{more}.", folders(n), names.join(", ")));
+        parts.push(format!("Couldn't use {} from \"recentFolders\" in Plica's settings.json: {}{more}.", folders(n), names.join(", ")));
     }
     if let Some(first) = walk.unreadable.first() {
         let n = walk.unreadable.len();
@@ -219,7 +232,7 @@ pub fn gaps(missing: &[PathBuf], walk: &Walk, home: &Path) -> Option<String> {
     }
     if walk.unvisited > 0 {
         parts.push(format!(
-            "Stopped after {} seconds with {} not searched; to search fewer, list the folders you want in \"recentFolders\" in Plica's settings.json.",
+            "Ran out of time ({} seconds) with {}, and everything in them, not searched; to search fewer, list the folders you want in \"recentFolders\" in Plica's settings.json.",
             BUDGET.as_secs(),
             folders(walk.unvisited)
         ));
@@ -249,12 +262,12 @@ pub fn list(roots: &[PathBuf], home: &Path, now: SystemTime) -> (Option<FileList
 /// off the main thread.
 pub fn open(app: &AppHandle, from: Option<String>) {
     let Ok(home) = app.path().home_dir() else { return };
-    let (roots, missing) = roots(&home, crate::settings::recent_folders(app));
+    let (roots, unusable) = roots(&home, crate::settings::recent_folders(app));
     if let Some(label) = &from {
         crate::notify(app, Some(label), "Looking for recent changes…");
     }
     let (list, walk) = list(&roots, &home, SystemTime::now());
-    let gaps = gaps(&missing, &walk, &home);
+    let gaps = gaps(&unusable, &walk, &home);
     let Some(list) = list else {
         crate::notify(app, from.as_deref(), &nothing_found(&roots, gaps.as_deref(), &home));
         return;
@@ -343,7 +356,10 @@ mod tests {
         assert_eq!(got.iter().filter(|r| r.to_string_lossy().to_lowercase().ends_with("projects")).count(), 1);
         assert!(missing.is_empty(), "a missing default folder is normal: {missing:?}");
         // A folder named in recentFolders that doesn't exist is reported, not silently dropped.
-        assert_eq!(roots(&home, Some(vec!["~/Projects".into(), "/nope".into()])), (vec![home.join("Projects")], vec![PathBuf::from("/nope")]));
+        assert_eq!(roots(&home, Some(vec!["~/Projects".into(), "/nope".into()])), (vec![home.join("Projects")], vec![(PathBuf::from("/nope"), "not found".to_string())]));
+        // A folder inside another one in the list is scanned once, as part of the outer one.
+        fs::create_dir_all(home.join("Projects/app")).unwrap();
+        assert_eq!(roots(&home, Some(vec!["~/Projects/app".into(), "~/Projects".into()])).0, vec![home.join("Projects")]);
         fs::remove_dir_all(&home).unwrap();
     }
 
@@ -380,7 +396,8 @@ mod tests {
         fs::create_dir_all(dir.join("locked")).unwrap();
         fs::write(dir.join("locked/secret.md"), "x").unwrap();
         fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
-        let w = walk(std::slice::from_ref(&dir), at(0));
+        // Given twice (nested roots used to do this), it's still named once.
+        let w = walk(&[dir.clone(), dir.join("locked")], at(0));
         fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(w.files.is_empty());
@@ -396,15 +413,15 @@ mod tests {
         assert_eq!(nothing_found(&roots, None, home), "No Markdown or text files changed in the last 7 days in ~/Workspace.");
         // A partial search never claims nothing changed.
         let partial = Walk { unreadable: vec!["/u/Workspace/a".into(), "/u/Workspace/b".into()], unvisited: 40, ..Default::default() };
-        let msg = gaps(&[PathBuf::from("/u/Wrokspace")], &partial, home).unwrap();
+        let msg = gaps(&[(PathBuf::from("/u/Wrokspace"), "not found".into())], &partial, home).unwrap();
         assert_eq!(
             msg,
-            "Couldn't find 1 folder from \"recentFolders\" in Plica's settings.json: ~/Wrokspace. \
+            "Couldn't use 1 folder from \"recentFolders\" in Plica's settings.json: ~/Wrokspace (not found). \
              Couldn't open 2 folders, such as ~/Workspace/a. \
-             Stopped after 8 seconds with 40 folders not searched; to search fewer, list the folders you want in \"recentFolders\" in Plica's settings.json."
+             Ran out of time (8 seconds) with 40 folders, and everything in them, not searched; to search fewer, list the folders you want in \"recentFolders\" in Plica's settings.json."
         );
         let found = nothing_found(&roots, Some(&msg), home);
-        assert!(found.starts_with("Found no Markdown or text files changed in the last 7 days in ~/Workspace, but the search wasn't complete. Couldn't find"), "{found}");
+        assert!(found.starts_with("Found no Markdown or text files changed in the last 7 days in ~/Workspace, but the search wasn't complete. Couldn't use"), "{found}");
         let one = Walk { unreadable: vec!["/u/Workspace/a".into()], ..Default::default() };
         assert_eq!(gaps(&[], &one, home).unwrap(), "Couldn't open ~/Workspace/a.");
         assert_eq!(nothing_found(&[], Some("Couldn't find 1 folder."), home), "No folders to look in. Couldn't find 1 folder.");

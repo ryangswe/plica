@@ -411,7 +411,10 @@ function reopenWithEncoding(label: string) {
 /** Commands from the native menu bar (macOS). */
 function runCommand(id: string) {
   if (id.startsWith("encoding:")) return reopenWithEncoding(id.slice("encoding:".length));
-  if (id.startsWith("notice:")) return showToast(id.slice("notice:".length), 5000);
+  if (id.startsWith("notice:")) {
+    const msg = id.slice("notice:".length);
+    return showToast(msg, readingMs(msg));
+  }
   if (id === "toggle-raw") setMode(mode === "raw" ? "rendered" : "raw");
   else if (id === "toggle-sidebar") toggleSidebar();
   else if (id === "reload" && doc?.path) void openPath(doc.path, { pushHistory: false });
