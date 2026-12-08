@@ -10,7 +10,7 @@ Full rationale for this theme's decisions, newest first. The lean, auto-loaded i
 **Status:** live, indexed
 
 **Context.** The owner's other repositories already use the kit, and its review checklists, checklist 7
-in particular, never reached plica. Plica is in maintenance mode, so the light level fits.
+in particular, never reached plica. Plica is a small project maintained by one person, so the light level fits.
 
 **Decision.** The repository uses the workflow kit (github.com/ryangswe/claude-workflow): a
 committed `.claude/` with agents, skills and a branch guard, this decisions record, and
@@ -18,4 +18,4 @@ committed `.claude/` with agents, skills and a branch guard, this decisions reco
 `workflow-kit sync`; `CLAUDE.md` and these docs are the repository's own.
 
 **Rejected.** The full level, which adds planning agents and orchestration rules that a
-maintenance-mode project with one session at a time doesn't need.
+small project worked on by one session at a time doesn't need.

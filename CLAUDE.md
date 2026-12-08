@@ -3,17 +3,19 @@
 Cross-platform read-only viewer for Markdown and other dev files (Tauri 2 + TypeScript, no UI framework).
 How the code is organized, tested and released: ARCHITECTURE.md.
 Maintainers: status, roadmap and product decisions live in the private `plica-docs` repo, cloned next to
-this one (`~/Workspace/plica-docs`). If you have it, **read its HANDOFF.md first**; record decisions in its
+this one (`~/Workspace/plica-docs`). If you have it, **read its HANDOFF.md first**; record product decisions in its
 PRODUCT.md. Never copy those notes into this repo, which is public.
 
 ## Commands
 
+- `npm ci`: install the dependencies
 - `npm run tauri dev`: run the desktop app
 - `npm run dev`: UI only, in a browser (drag & drop files)
 - `npm run typecheck && npm run lint && npm test && npm run test:e2e`: run all of these before committing (the lint finds unhandled promises and missed switch cases)
 - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml`
   (also before committing; CI runs both)
-- `npm run tauri build`: installers for the current OS
+- `npm run build`: build the web UI into `dist/` (quick; prints the bundle sizes)
+- `npm run tauri build`: installers for the current OS (slow)
 - `tests/macos/smoke.sh`: after installing the built .app on a Mac, checks double-click/open flows and
   native tabs (run it when touching window or file-opening code in `lib.rs`)
 - Workflow check: `python3 .claude/workflow/check.py`
@@ -38,8 +40,9 @@ PRODUCT.md. Never copy those notes into this repo, which is public.
   `.claude/hooks/guard-default-branch.py` blocks edits, `git commit` and pushes to it as a backstop,
   but does not judge other shell writes (`sed -i`, `>>`).
 - Stage explicit paths; never `git add .` or a whole directory.
-- Product decisions go in plica-docs/PRODUCT.md, as above. Process and tooling decisions a later
-  session could plausibly reopen go here: one line in the auto-loaded index @docs/decisions.md and
+- Product decisions (direction, roadmap, scope) go in plica-docs/PRODUCT.md, as above. Technical
+  decisions a later session could plausibly reopen (architecture, contracts, security and privacy
+  posture, process and tooling) go here: one line in the auto-loaded index @docs/decisions.md and
   the full entry in its `docs/decisions/<theme>.md`. The index header sets the format and budget.
 - **Size the task first, and say which lane in one line.** A *small change* (a few files, easy to
   revert, and no change to a shared contract, security or privacy posture, or product behaviour)
@@ -55,9 +58,10 @@ PRODUCT.md. Never copy those notes into this repo, which is public.
 ## Owner-only actions
 
 - Merging into `main`.
-- Raising the version. A push to `main` that raises it creates a draft GitHub Release with
-  installers (`.github/workflows/release.yml`), and publishing that draft, which creates the tag,
-  is the owner's too.
+- Deciding to release. Prepare a version bump only when the owner asks for a release: a push to
+  `main` that raises the version creates a draft GitHub Release with installers
+  (`.github/workflows/release.yml`). Publishing that draft, which creates the tag, and deleting,
+  editing or rebuilding a GitHub Release are the owner's too.
 - Changing the repository's settings, secrets or branch rules.
 
 ## Review and verification
