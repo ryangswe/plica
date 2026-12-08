@@ -5,6 +5,12 @@ All notable changes to Plica are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- macOS install script: a failed update no longer leaves you without Plica. The new app is copied and checked
+  next to the old one before they're swapped, and the old one stays if anything fails, including when Plica
+  won't quit. The downloads now give up after a time limit instead of hanging.
+
 ### Added
 
 - macOS: a one-line install from Terminal (`scripts/install-macos.sh`). It checks the download's SHA-256 and

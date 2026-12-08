@@ -35,7 +35,8 @@ jobs:
       - name: Decide
         id: plan
         run: |
-          git ls-remote --tags origin 'refs/tags/v*' | sed 's#.*refs/tags/##' | grep -v '\^{}$' > "$RUNNER_TEMP/tags.txt" || true
+          tags="$(git ls-remote --tags origin 'refs/tags/v*')" # an unreachable remote fails here, not as "no tags"
+          printf '%s\n' "$tags" | sed 's#.*refs/tags/##' | { grep -v '\^{}$' || true; } > "$RUNNER_TEMP/tags.txt"
           node scripts/release-plan.ts "$RUNNER_TEMP/tags.txt" "$RUNNER_TEMP/notes.md" >> "$GITHUB_OUTPUT"
       - name: Create the draft release
         id: draft
@@ -44,8 +45,10 @@ jobs:
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
           # One draft per version: if it exists (an earlier push already drafted this version), build nothing.
-          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -qx "v$VERSION"; then
-            echo "A release for v$VERSION already exists; publish or delete it first." >&2
+          # Read the list first: with pipefail, `gh | grep -q` can fail when grep stops early and draft twice.
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')"
+          if grep -qxF "v$VERSION" <<< "$existing"; then
+            echo "::warning::A release for v$VERSION already exists, so nothing was built. To rebuild it, delete that release and re-run this workflow."
             exit 0
           fi
           id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="v$VERSION" -f target_commitish="$GITHUB_SHA" \

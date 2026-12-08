@@ -30,10 +30,11 @@ jobs:
       - run: npm test
       - name: Release plan (versions agree; a new version has a dated CHANGELOG section)
         run: |
-          git ls-remote --tags origin 'refs/tags/v*' | sed 's#.*refs/tags/##' | grep -v '\^{}$' > "$RUNNER_TEMP/tags.txt" || true
+          tags="$(git ls-remote --tags origin 'refs/tags/v*')" # an unreachable remote fails here, not as "no tags"
+          printf '%s\n' "$tags" | sed 's#.*refs/tags/##' | { grep -v '\^{}$' || true; } > "$RUNNER_TEMP/tags.txt"
           node --experimental-strip-types scripts/release-plan.ts "$RUNNER_TEMP/tags.txt" "$RUNNER_TEMP/notes.md"
       - name: Lint the macOS install script
-        run: shellcheck scripts/install-macos.sh
+        run: shellcheck scripts/install-macos.sh tests/macos/install-test.sh
       - run: npx playwright install --with-deps chromium webkit
       - run: npm run test:e2e
       - uses: actions/upload-artifact@v7
@@ -73,3 +74,6 @@ jobs:
       - run: mkdir dist
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Install script (a failed install keeps the installed app)
+        if: runner.os == 'macOS'
+        run: bash tests/macos/install-test.sh
