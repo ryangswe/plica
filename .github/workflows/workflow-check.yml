@@ -1,0 +1,19 @@
+name: Workflow check
+
+# CLAUDE.md budget, the decisions record's format and the kit's skills. It runs on every change,
+# docs included, because CLAUDE.md and docs/decisions/ are what it checks (ci.yml skips docs-only changes).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Workflow check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 .claude/workflow/check.py
