@@ -17,6 +17,7 @@ import { pickRenderer } from "../../src/renderers";
 import { renderRaw } from "../../src/renderers/raw";
 import type { FileDoc, RenderContext } from "../../src/types";
 import { ago, createSidebar, droppedOutside, sortByName, type ListItem } from "../../src/sidebar";
+import { readingMs } from "../../src/lib/dom";
 
 const fixture = (name: string) => readFileSync(`${process.cwd()}/tests/fixtures/${name}`, "utf8");
 const doc = (name: string, text = fixture(name)): FileDoc => ({ path: `/tmp/fx/${name}`, name, text, size: text.length, binary: false, truncated: false, encoding: "UTF-8" });
@@ -249,6 +250,11 @@ describe("helpers", () => {
   it("lets the opener plugin open web links (without a URL scope it refuses all of them)", () => {
     const caps = JSON.parse(readFileSync(`${process.cwd()}/src-tauri/capabilities/default.json`, "utf8"));
     expect(caps.permissions).toContain("opener:allow-default-urls");
+  });
+  it("shows a long notice long enough to read", () => {
+    expect(readingMs("Reloaded")).toBe(2500);
+    const settingsError = "Plica's settings file has an error, so settings changes aren't saved until it's fixed or deleted: it isn't valid JSON (line 3, column 3). /Users/me/Library/Application Support/dev.plica.viewer/settings.json";
+    expect(readingMs(settingsError)).toBeGreaterThan(12_000);
   });
   it("signs the macOS app ad hoc, so a downloaded copy isn't reported as damaged", () => {
     // Without a signing identity only the executable is signed (by the linker), not the bundle, and

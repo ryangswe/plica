@@ -4,7 +4,7 @@ import type { FileDoc, RenderContext, Renderer } from "./types";
 import { createBrowserHost, createTauriHost, isTauri, type Host } from "./host";
 import { pickRenderer, rawLanguageFor } from "./renderers";
 import { renderRaw } from "./renderers/raw";
-import { el, formatBytes } from "./lib/dom";
+import { el, formatBytes, readingMs } from "./lib/dom";
 import { hasScheme, resolveRelative, splitFragment, stripLineSuffix } from "./lib/paths";
 import { readWithRetry, staleMessage } from "./lib/reload";
 import type { RemotePolicy } from "./lib/sanitize";
@@ -97,10 +97,12 @@ const history: string[] = [];
 let renderToken = 0;
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
+let toastTimer = 0;
 function showToast(msg: string, ms = 1600) {
   toast.textContent = msg;
   toast.classList.add("show");
-  window.setTimeout(() => toast.classList.remove("show"), ms);
+  window.clearTimeout(toastTimer); // an earlier toast's timer mustn't hide this one early
+  toastTimer = window.setTimeout(() => toast.classList.remove("show"), ms);
 }
 
 function emptyState(): HTMLElement {
@@ -538,7 +540,7 @@ async function boot() {
     error: (m) => showToast(m, 3500),
     dragging: (on) => (dropOverlay.hidden = !on),
     command: runCommand,
-    notice: (m) => showToast(m, 2500),
+    notice: (m) => showToast(m, readingMs(m)),
     chrome: ({ tabBarInset, fullscreen }) => {
       // macOS tab bar shown: move the toolbar below it. Full screen: no traffic lights to make room for.
       const root = document.documentElement;

@@ -37,3 +37,8 @@ export function extOf(name: string): string {
 export function toolbar(...children: (Node | string)[]): HTMLElement {
   return el("div", { class: "toolbar" }, ...children);
 }
+
+/** How long to show a message: at least 2.5 s, plus time to read a long one (about 15 characters a second). */
+export function readingMs(msg: string): number {
+  return Math.max(2500, Math.round(msg.length * 66));
+}
