@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/guard-default-branch.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.agent-workflow/hooks/guard-default-branch.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\"",
             "timeout": 15,
             "statusMessage": "Checking the branch guard"
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/stop-checks.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" baseline",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.agent-workflow/hooks/stop-checks.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" baseline",
             "timeout": 180,
             "statusMessage": "Checking the Stop checks' baseline"
           }
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/stop-checks.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.agent-workflow/hooks/stop-checks.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop",
             "timeout": 180,
             "statusMessage": "Running the Stop checks"
           }
@@ -48,6 +48,9 @@
       "Read(**/.env.local)",
       "Read(**/.env.*.local)",
       "Read(**/.env.production)"
+    ],
+    "ask": [
+      "Edit(**/.agent-workflow/**)"
     ]
   }
 }

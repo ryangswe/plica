@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Check that the workflow's docs and config agree with themselves.
 
-    python3 .claude/workflow/check.py            # from the repository root
-    python3 .claude/workflow/check.py --root DIR
+    python3 .agent-workflow/check.py            # from the repository root
+    python3 .agent-workflow/check.py --root DIR
 
 Copied into the repository by the workflow kit (managed: `workflow-kit sync` updates it). Run it
 in CI or a test so a broken rule fails a build rather than relying on anyone to remember it.
-Budgets come from `.claude/workflow.json`. Standard library only; exit 1 on any failure.
+Budgets come from `.agent-workflow/config.json`. Standard library only; exit 1 on any failure.
 
-Checks:
-- CLAUDE.md stays under its byte budget (it loads in every session).
-- Every skill in .claude/skills/ has a name matching its directory and a description, and is
-  named in backticks in CLAUDE.md or an agent file (an unnamed skill is never opened).
+Checks (the tools come from the kit's lock; without one, Claude Code alone):
+- With Claude Code: CLAUDE.md exists and stays under its byte budget (it loads in every session).
+- With Antigravity: AGENTS.md exists, and it and each always-on rule in .agents/rules/ stay under
+  24,000 bytes with their `@[label](path)` includes expanded, which is where Antigravity cuts them.
+- With both: CLAUDE.md starts with `@AGENTS.md`, and the two files together stay under the budget.
+- Every skill in .claude/skills/ and .agents/skills/ has a name matching its directory and a
+  description, and is named in backticks in CLAUDE.md, AGENTS.md or an agent file (an unnamed
+  skill is never opened). A skill in both folders has identical copies.
 - Every path-scoped rule in .claude/rules/ has a strict `paths:` header whose fixed prefixes exist
-  (a header that fails to parse makes the rule load in every session instead).
+  (a header that fails to parse makes the rule load in every session instead). Every rule in
+  .agents/rules/ has a header with a known `trigger:`.
 - docs/decisions.md, if present: under its byte budget, lines within the length limit, each theme
   heading names an existing detail file, each detail file under its own budget when one is set
   (entries that no longer apply move to docs/decisions/archive/, which is not checked); every
@@ -21,8 +26,10 @@ Checks:
   `live, indexed`, and every claim names an index line.
 - docs/plans/README.md, if present: its "Active plans" list agrees with each dated plan's
   `Status:` line (a closed plan is not listed; an open one is).
-- "stop_checks" in .claude/workflow.json, if present: a non-empty list of checks, each with a
+- "stop_checks" in .agent-workflow/config.json, if present: a non-empty list of checks, each with a
   name, a command and a positive timeout_seconds of at most 60, adding up to no more than 120.
+- Once a repository has no stubs at the old script paths (it dropped them, or never had them),
+  CLAUDE.md, AGENTS.md and the config name no path from the kit's old layout in .claude/.
 """
 
 from __future__ import annotations
@@ -46,8 +53,15 @@ STATUS = re.compile(
 INDEX_LINE = re.compile(r"^- (\d{4}-\d{2}(?:-\d{2})?) — ")
 HEADING = re.compile(r"^## (\d{4}-\d{2}(?:-\d{2})?) — ")
 TERMINAL = re.compile(r"^(Done|Closed|Superseded|Shelved)\b", re.I)
-STOP_CHECKS_CAP_SECONDS = 120  # CAP_SECONDS in .claude/hooks/stop-checks.py
+ANTIGRAVITY_FILE_MAX_BYTES = 24000  # Antigravity cuts an instructions or rule file here
+INCLUDE = re.compile(r"@\[[^\]]*\]\(([^)\s]+)\)")  # Antigravity's include: @[label](path)
+TRIGGERS = ("always_on", "manual", "model_decision", "glob")
+STOP_CHECKS_CAP_SECONDS = 120  # CAP_SECONDS in .agent-workflow/hooks/stop-checks.py
 STOP_CHECK_MAX_SECONDS = 60    # PER_CHECK_SECONDS there
+# Paths of the kit's old layout (OLD_PATHS in workflow-kit).
+OLD_PATHS = (".claude/workflow.lock.json", ".claude/workflow.json", ".claude/workflow/check.py",
+             ".claude/workflow/gc.py", ".claude/hooks/guard-default-branch.py",
+             ".claude/hooks/stop-checks.py", ".claude/review-checklists.md")
 
 
 class Report:
@@ -64,46 +78,105 @@ def frontmatter(text: str) -> str | None:
     return m.group(1) if m else None
 
 
-def check_claude_md(root: Path, cfg: dict, r: Report) -> None:
-    path = root / "CLAUDE.md"
-    if not path.exists():
-        r.fail("CLAUDE.md", "missing")
-        return
-    size = path.stat().st_size
-    if size > cfg["claude_md_max_bytes"]:
-        r.fail("CLAUDE.md", f"{size} bytes, over the {cfg['claude_md_max_bytes']} budget: "
-                            "cut always-on text, or move procedures to a skill")
-
-
-def check_skills(root: Path, r: Report) -> None:
-    skills_dir = root / ".claude/skills"
-    if not skills_dir.is_dir():
-        return
-    always_on = [(root / "CLAUDE.md").read_text(encoding="utf-8-sig")] if (root / "CLAUDE.md").exists() else []
-    agents = root / ".claude/agents"
-    if agents.is_dir():
-        always_on += [p.read_text(encoding="utf-8-sig") for p in sorted(agents.glob("*.md"))]
-    text = "\n".join(always_on)
-    for skill in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
-        file = skill / "SKILL.md"
-        if not file.exists():
-            r.fail("skills", f"{skill.name}: missing SKILL.md")
+def repo_tools(root: Path) -> set:
+    for rel in (".agent-workflow/lock.json", ".claude/workflow.lock.json"):
+        try:
+            lock = json.loads((root / rel).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
             continue
-        fm = frontmatter(file.read_text(encoding="utf-8-sig")) or ""
-        if not re.search(rf"^name: *[\"']?{re.escape(skill.name)}[\"']? *$", fm, re.M):
-            r.fail("skills", f"{skill.name}: frontmatter `name:` must match its directory")
-        if not re.search(r"^description: \S", fm, re.M):
-            r.fail("skills", f"{skill.name}: frontmatter needs a `description:`")
-        if f"`{skill.name}`" not in text:
-            r.fail("skills", f"{skill.name}: not named in backticks in CLAUDE.md or an agent "
-                             "file, so nothing tells Claude to load it")
+        if isinstance(lock, dict):
+            return {t for t in (lock.get("tools") or []) if t in ("claude", "antigravity")} or {"claude"}
+    return {"claude"}
 
 
-def check_rules(root: Path, r: Report) -> None:
+def expanded_size(path: Path, root: Path, r: Report, depth: int = 0) -> int:
+    """A file's size in bytes with its `@[label](path)` includes expanded, as Antigravity counts it."""
+    data = path.read_bytes()
+    size = len(data)
+    for m in INCLUDE.finditer(data.decode("utf-8", "replace")):
+        included = path.parent / m.group(1)
+        if not included.is_file():
+            r.fail("includes", f"{path.relative_to(root)} includes `{m.group(1)}`, which does not exist")
+        elif depth < 4:
+            size += expanded_size(included, root, r, depth + 1) - len(m.group(0).encode())
+    return size
+
+
+def check_expanded(path: Path, root: Path, r: Report) -> None:
+    size = expanded_size(path, root, r)
+    if size > ANTIGRAVITY_FILE_MAX_BYTES:
+        r.fail(str(path.relative_to(root)), f"{size} bytes with its includes expanded, over the "
+               f"{ANTIGRAVITY_FILE_MAX_BYTES} at which Antigravity cuts it")
+
+
+def check_instructions(root: Path, cfg: dict, tools: set, r: Report) -> None:
+    claude, agents = root / "CLAUDE.md", root / "AGENTS.md"
+    budget = cfg["claude_md_max_bytes"]
+    if "claude" in tools:
+        if not claude.exists():
+            r.fail("CLAUDE.md", "missing")
+        elif "antigravity" in tools:
+            lines = [line.strip() for line in claude.read_text(encoding="utf-8-sig").splitlines()]
+            if next((line for line in lines if line), "") != "@AGENTS.md":
+                r.fail("CLAUDE.md", "with Antigravity named too, its first line must be `@AGENTS.md`, "
+                       "which imports the shared instructions (`workflow-kit split-instructions --apply`)")
+            if agents.exists():
+                size = claude.stat().st_size + agents.stat().st_size
+                if size > budget:
+                    r.fail("CLAUDE.md", f"with AGENTS.md, {size} bytes, over the {budget} budget: cut "
+                                        "always-on text, or move procedures to a skill")
+        elif claude.stat().st_size > budget:
+            r.fail("CLAUDE.md", f"{claude.stat().st_size} bytes, over the {budget} budget: "
+                                "cut always-on text, or move procedures to a skill")
+    if "antigravity" in tools:
+        if not agents.exists():
+            r.fail("AGENTS.md", "missing: Antigravity reads the repository's instructions there")
+        else:
+            check_expanded(agents, root, r)
+        rules = root / ".agents/rules"
+        for rule in sorted(rules.rglob("*.md")) if rules.is_dir() else []:
+            fm = frontmatter(rule.read_text(encoding="utf-8-sig")) or ""
+            if re.search(r"^trigger: *always_on *$", fm, re.M):
+                check_expanded(rule, root, r)
+
+
+def check_skills(root: Path, tools: set, r: Report) -> None:
+    texts = [(root / name).read_text(encoding="utf-8-sig") for name in ("CLAUDE.md", "AGENTS.md")
+             if (root / name).exists()]
+    for agents in (root / ".claude/agents", root / ".agents/agents"):
+        if agents.is_dir():
+            texts += [p.read_text(encoding="utf-8-sig") for p in sorted(agents.glob("*.md"))]
+    text = "\n".join(texts)
+    # Other tools use .agents/ too, so it is checked only for a repository that names Antigravity.
+    folders = (".claude/skills", ".agents/skills") if "antigravity" in tools else (".claude/skills",)
+    for folder in folders:
+        skills_dir = root / folder
+        if not skills_dir.is_dir():
+            continue
+        for skill in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
+            file = skill / "SKILL.md"
+            label = skill.name if folder == ".claude/skills" else f"{folder}/{skill.name}"
+            if not file.exists():
+                r.fail("skills", f"{label}: missing SKILL.md")
+                continue
+            fm = frontmatter(file.read_text(encoding="utf-8-sig")) or ""
+            if not re.search(rf"^name: *[\"']?{re.escape(skill.name)}[\"']? *$", fm, re.M):
+                r.fail("skills", f"{label}: frontmatter `name:` must match its directory")
+            if not re.search(r"^description: \S", fm, re.M):
+                r.fail("skills", f"{label}: frontmatter needs a `description:`")
+            if f"`{skill.name}`" not in text:
+                r.fail("skills", f"{label}: not named in backticks in CLAUDE.md, AGENTS.md or an agent "
+                                 "file, so nothing tells an agent to load it")
+            other = root / ".agents/skills" / skill.name / "SKILL.md"
+            if folder == ".claude/skills" and "antigravity" in tools and other.exists() and (
+                    file.read_bytes().replace(b"\r\n", b"\n") != other.read_bytes().replace(b"\r\n", b"\n")):
+                r.fail("skills", f"{skill.name}: the copies in .claude/skills/ and .agents/skills/ differ; "
+                                 "a repository that edits a skill edits both copies")
+
+
+def check_rules(root: Path, tools: set, r: Report) -> None:
     rules_dir = root / ".claude/rules"
-    if not rules_dir.is_dir():
-        return
-    for rule in sorted(rules_dir.rglob("*.md")):
+    for rule in sorted(rules_dir.rglob("*.md")) if rules_dir.is_dir() else []:
         name = rule.relative_to(rules_dir)
         fm = frontmatter(rule.read_text(encoding="utf-8-sig"))
         if fm is None:
@@ -119,6 +192,15 @@ def check_rules(root: Path, r: Report) -> None:
             prefix = re.split(r"[*?[{]", glob)[0].rstrip("/")
             if prefix and not (root / prefix).exists():
                 r.fail("rules", f"{name}: `{glob}` names `{prefix}`, which does not exist")
+    agents_rules = root / ".agents/rules"
+    if "antigravity" not in tools:
+        return  # another tool's rules folder
+    for rule in sorted(agents_rules.rglob("*.md")) if agents_rules.is_dir() else []:
+        fm = frontmatter(rule.read_text(encoding="utf-8-sig")) or ""
+        m = re.search(r"^trigger: *(\S+) *$", fm, re.M)
+        if not m or m.group(1) not in TRIGGERS:
+            r.fail("rules", f".agents/rules/{rule.relative_to(agents_rules)}: needs a header with "
+                            f"`trigger:` set to one of {', '.join(TRIGGERS)}")
 
 
 def check_decisions(root: Path, cfg: dict, r: Report) -> None:
@@ -251,19 +333,43 @@ def check_stop_checks(cfg: dict, r: Report) -> None:
                "pick a quicker subset")
 
 
+def check_old_paths(root: Path, cfg_path: Path, r: Report) -> None:
+    lock_path = root / ".agent-workflow/lock.json"
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return  # the old layout, or no kit lock: nothing has moved
+    if not isinstance(lock, dict):
+        return
+    if lock.get("legacy"):
+        return  # the stubs still answer at the old paths
+    for path in (root / "CLAUDE.md", root / "AGENTS.md", cfg_path):
+        if not path.is_file():
+            continue
+        for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+            old = next((old for old in OLD_PATHS if old in line), None)
+            if old:
+                r.fail("old paths", f"{path.relative_to(root)}:{n} names {old}, which the kit moved "
+                                    "to .agent-workflow/")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=".")
     root = Path(parser.parse_args().root).resolve()
-    cfg_path = root / ".claude/workflow.json"
+    # Earlier kits kept the config at .claude/workflow.json; a repository not yet moved still does.
+    cfg_path = next((p for p in (root / ".agent-workflow/config.json", root / ".claude/workflow.json")
+                     if p.exists()), root / ".claude/workflow.json")
     cfg = {**DEFAULTS, **(json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {})}
     r = Report()
-    check_claude_md(root, cfg, r)
-    check_skills(root, r)
-    check_rules(root, r)
+    tools = repo_tools(root)
+    check_instructions(root, cfg, tools, r)
+    check_skills(root, tools, r)
+    check_rules(root, tools, r)
     check_decisions(root, cfg, r)
     check_plans(root, r)
     check_stop_checks(cfg, r)
+    check_old_paths(root, cfg_path, r)
     for failure in r.failures:
         print(f"FAIL {failure}")
     if not r.failures:

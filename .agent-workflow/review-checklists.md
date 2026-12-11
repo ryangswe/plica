@@ -18,8 +18,9 @@ without the previous step's verdict. These lists make those questions routine.
   or `→ existing issue N` for an item that found a problem, and the rest grouped as
   `n/a: <items> (<one reason>)`. An item you could not settle goes under UNRESOLVED QUESTIONS.
 - Then apply any review additions this repository keeps: project-specific risks such as supported
-  browsers, shipped client versions or data that must stay sealed, in `CLAUDE.md` or a file it
-  names (for example `docs/review-additions.md`, which keeps the always-loaded `CLAUDE.md` small).
+  browsers, shipped client versions or data that must stay sealed, in the instructions file
+  (`AGENTS.md`, or `CLAUDE.md` in Claude Code) or a file it names (for example
+  `docs/review-additions.md`, which keeps the always-loaded instructions small).
   This file is managed by the workflow kit, so project lines never go here.
 
 ## 1. State and lifecycle
@@ -102,7 +103,7 @@ a pointer, writes a manifest or index, or changes a step of an operator procedur
 
 Use when the diff touches sign-in, tokens, sessions, permissions or user data, adds a log line,
 error message or request that carries user data, a token or a path, publishes something, adds
-third-party code, or changes a hook or the `stop_checks` in `.claude/workflow.json`.
+third-party code, or changes a hook or the `stop_checks` in `.agent-workflow/config.json`.
 
 1. Is every input from outside (a message, URL, file, request or stored value) validated
    before use, not cast?
