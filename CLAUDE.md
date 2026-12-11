@@ -18,7 +18,7 @@ PRODUCT.md. Never copy those notes into this repo, which is public.
 - `npm run tauri build`: installers for the current OS (slow)
 - `tests/macos/smoke.sh`: after installing the built .app on a Mac, checks double-click/open flows and
   native tabs (run it when touching window or file-opening code in `lib.rs`)
-- Workflow check: `python3 .claude/workflow/check.py`
+- Workflow check: `python3 .agent-workflow/check.py`
 
 ## Conventions
 
@@ -37,8 +37,8 @@ PRODUCT.md. Never copy those notes into this repo, which is public.
 ## Working agreements
 
 - **Never change files on the default branch** (`main`). Branch first (`git checkout -b <slug>`).
-  `.claude/hooks/guard-default-branch.py` blocks edits, `git commit` and pushes to it as a backstop,
-  but does not judge other shell writes (`sed -i`, `>>`).
+  `.agent-workflow/hooks/guard-default-branch.py` blocks edits, `git commit` and pushes to it as a
+  backstop, but does not judge other shell writes (`sed -i`, `>>`).
 - Stage explicit paths; never `git add .` or a whole directory.
 - Product decisions (direction, roadmap, scope) go in plica-docs/PRODUCT.md, as above. Technical
   decisions a later session could plausibly reopen (architecture, contracts, security and privacy

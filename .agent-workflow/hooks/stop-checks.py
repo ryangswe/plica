@@ -2,7 +2,7 @@
 """Stop checks: hold a session that broke a check which passed earlier in the same session.
 
 Installed by the workflow kit (managed: `workflow-kit sync` updates it). It does nothing until the
-repository lists checks under "stop_checks" in .claude/workflow.json:
+repository lists checks under "stop_checks" in .agent-workflow/config.json:
 
     "stop_checks": [
       {"name": "tests", "command": "python3 -m unittest", "timeout_seconds": 60}
@@ -19,6 +19,11 @@ repository lists checks under "stop_checks" in .claude/workflow.json:
   until it has passed once more, and no check holds while `stop_hook_active` is set, so the hook
   can't loop. A check that was already failing, or has never passed in this session, only produces
   a notice.
+
+Antigravity (`stop-checks.py baseline|stop --format antigravity`, wired in .agents/hooks.json): the
+same commands on Antigravity's payload (`conversationId`, `continuationActive`). A hold answers
+{"decision": "continue", "reason": <the check's record>} on stdout; anything else answers
+{"decision": "allow"}. Notices go to stderr, and the hook always exits 0.
 
 The checks must be a fixed set, write no file git can see, and be safe to run twice at once. Any
 unexpected failure exits 0: a broken hook must mean "no hook", never "no stopping" or "no edits".
@@ -71,13 +76,23 @@ def _home_to_tilde(text):
     return text.replace(home, "~") if home and home != "~" else text
 
 
+# The kit's config is moving from .claude/workflow.json to .agent-workflow/config.json; the new path
+# is read first. Until every repository has moved, the old one is read when the new one is absent.
+CONFIG_PATHS = (os.path.join(".agent-workflow", "config.json"), os.path.join(".claude", "workflow.json"))
+
+
 def load_checks():
     """The configured checks, or None when there are none or the config is unusable."""
-    try:
-        with open(os.path.join(CHECKOUT, ".claude", "workflow.json"), encoding="utf-8") as f:
-            raw = json.load(f).get("stop_checks")
-    except Exception:
-        return None
+    raw = None
+    for rel in CONFIG_PATHS:  # a config that can't be read is skipped, so a broken new one never
+        try:                  # hides a good old one
+            with open(os.path.join(CHECKOUT, rel), encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception:
+            continue
+        if isinstance(cfg, dict):
+            raw = cfg.get("stop_checks")
+            break
     if not isinstance(raw, list) or not raw:
         return None
     checks = []
@@ -287,9 +302,15 @@ def time_left(started):
     return DEADLINE_SECONDS - (time.time() - started) - RESERVE_SECONDS
 
 
+ANTIGRAVITY = False  # set by `--format antigravity`; see _antigravity() below
+
+
 def _notice(lines):
     if lines:
-        print(json.dumps({"systemMessage": "Stop checks: " + " ".join(lines)}))
+        if ANTIGRAVITY:  # its stdout carries the decision alone
+            print("Stop checks: " + " ".join(lines), file=sys.stderr)
+        else:
+            print(json.dumps({"systemMessage": "Stop checks: " + " ".join(lines)}))
 
 
 # --- the two commands --------------------------------------------------------------------------
@@ -446,18 +467,77 @@ def cmd_stop(data, started):
         release_lock(lock_path)
 
 
-def main():
-    started = time.time()
+# Antigravity (`--format antigravity`): the edit tools in its hooks documentation, plus the older
+# names its app may still send. Its hooks answer on stdout with a JSON object that always holds a
+# "decision", and any exit code but 0 is ignored, so this format always exits 0.
+AG_EDIT_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content",
+                 "multi_replace_file_content", "create_file"}
+
+
+def _from_antigravity(data):
+    """Antigravity's payload in the shape the commands above read."""
+    call = data.get("toolCall") or {}
+    args = call.get("args") or {}
+    workspaces = data.get("workspacePaths") or []
+    cwd = data.get("cwd") or (workspaces[0] if workspaces else "") or CHECKOUT
+    path = ""
+    if call.get("name") in AG_EDIT_TOOLS:
+        path = args.get("Path") or args.get("TargetFile") or args.get("AbsolutePath") or ""
+        if path and not os.path.isabs(path):
+            path = os.path.join(cwd, path)
+    return {"session_id": data.get("conversationId"), "tool_input": {"file_path": path},
+            "stop_hook_active": bool(data.get("continuationActive")),
+            "background_tasks": data.get("fullyIdle") is False}
+
+
+def _antigravity(command, data, started):
+    """Run the command on Antigravity's payload. A hold becomes "continue", with the check's record as
+    the reason Antigravity shows the agent; everything else lets the call or the stop go ahead."""
+    import io
+    if command is cmd_stop and data.get("terminationReason", "NO_TOOL_CALL") != "NO_TOOL_CALL":
+        # Antigravity also calls Stop when the user cancels, on an error and at a limit. Only a turn
+        # that ended on its own is checked, so a cancelled session is never sent back to work.
+        print(json.dumps({"decision": "allow"}))
+        return 0
+    held = io.StringIO()
+    real_stderr, sys.stderr = sys.stderr, held
     try:
-        if len(sys.argv) != 2 or sys.argv[1] not in ("baseline", "stop"):
+        code = command(_from_antigravity(data), started)
+    finally:
+        sys.stderr = real_stderr
+    if code == 2 and command is cmd_stop:
+        print(json.dumps({"decision": "continue", "reason": held.getvalue().strip()}))
+    else:
+        if held.getvalue():
+            print(held.getvalue().rstrip(), file=sys.stderr)
+        print(json.dumps({"decision": "allow"}))
+    return 0
+
+
+def main():
+    global ANTIGRAVITY
+    started = time.time()
+    args = sys.argv[1:]
+    ANTIGRAVITY = args[1:] == ["--format", "antigravity"]
+    if ANTIGRAVITY:
+        args = args[:1]
+    try:
+        if len(args) != 1 or args[0] not in ("baseline", "stop"):
             return 0
+        command = cmd_baseline if args[0] == "baseline" else cmd_stop
         if not hasattr(os, "killpg"):
+            if ANTIGRAVITY:
+                print(json.dumps({"decision": "allow"}))
             return 0
         data = json.load(sys.stdin)
         if not isinstance(data, dict):
-            return 0
-        return (cmd_baseline if sys.argv[1] == "baseline" else cmd_stop)(data, started)
+            data = {}
+        if ANTIGRAVITY:
+            return _antigravity(command, data, started)
+        return command(data, started) if data else 0
     except Exception:
+        if ANTIGRAVITY:
+            print(json.dumps({"decision": "allow"}))
         return 0  # fail open
 
 
